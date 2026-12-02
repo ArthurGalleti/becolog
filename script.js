@@ -1,23 +1,3 @@
-/* =========================================
-   BECOLOG — SCRIPT PRINCIPAL (Firestore)
-   Firebase Authentication + Firestore
-   Coleções e campos idênticos às tabelas:
-
-   empresa          → EMPRESA
-   entregador       → ENTREGADOR
-   entrega          → ENTREGA
-   historico_status → HISTORICO_STATUS
-   chat_mensagens   → MENSAGENS DO CHAT
-
-   Obs.: senha_hash não é gravada — a senha fica no
-   Firebase Authentication. Os ids (id_empresa etc.)
-   guardam o uid / id do documento (texto), pois o
-   Firestore não tem AUTO_INCREMENT.
-========================================= */
-
-// =====================================
-// COLEÇÕES
-// =====================================
 
 const COL = {
     empresa: 'empresa',
@@ -25,10 +5,10 @@ const COL = {
     entrega: 'entrega',
     historico: 'historico_status',
     chat: 'chat_mensagens',
-    unicos: 'unicos' // trava de UNIQUE para cnpj / cpf
+    unicos: 'unicos'
 };
 
-// Valores dos campos ENUM de ENTREGA
+
 const STATUS_ENTREGA = ['pendente', 'aceita', 'em_andamento', 'concluida', 'cancelada'];
 const TIPOS_VEICULO = ['moto', 'carro', 'bicicleta', 'van'];
 
