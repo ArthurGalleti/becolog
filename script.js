@@ -1,44 +1,90 @@
-
 /* =========================================
-   BECOLOG — SCRIPT PRINCIPAL
+   BECOLOG — SCRIPT PRINCIPAL (Firestore)
    Firebase Authentication + Firestore
-   Acessibilidade
-   Entregas em tempo real
-   Identificação do entregador
-   Acompanhamento com mini mapa (Leaflet)
-   Histórico
-   Chat
+   Coleções e campos idênticos às tabelas:
+
+   empresa          → EMPRESA
+   entregador       → ENTREGADOR
+   entrega          → ENTREGA
+   historico_status → HISTORICO_STATUS
+   chat_mensagens   → MENSAGENS DO CHAT
+
+   Obs.: senha_hash não é gravada — a senha fica no
+   Firebase Authentication. Os ids (id_empresa etc.)
+   guardam o uid / id do documento (texto), pois o
+   Firestore não tem AUTO_INCREMENT.
 ========================================= */
+
+// =====================================
+// COLEÇÕES
+// =====================================
+
+const COL = {
+    empresa: 'empresa',
+    entregador: 'entregador',
+    entrega: 'entrega',
+    historico: 'historico_status',
+    chat: 'chat_mensagens',
+    unicos: 'unicos' // trava de UNIQUE para cnpj / cpf
+};
+
+// Valores dos campos ENUM de ENTREGA
+const STATUS_ENTREGA = ['pendente', 'aceita', 'em_andamento', 'concluida', 'cancelada'];
+const TIPOS_VEICULO = ['moto', 'carro', 'bicicleta', 'van'];
 
 // =====================================
 // VARIÁVEIS GLOBAIS
 // =====================================
 
-let currentRole = 'vendor';
+let currentRole = 'vendor';   // 'vendor' = empresa | 'driver' = entregador
 let registerRole = 'vendor';
 
-let currentUser = null;
-let currentUserData = null;
+let currentUser = null;       // usuário do Firebase Auth
+let currentUserData = null;   // documento de empresa / entregador
 
 let unsubscribeDeliveries = [];
-let historyUnsubscribe = null;
-let chatUnsubscribe = null;
-
-let currentChatDeliveryId = null;
-let currentChatDelivery = null;
-let chatReturnView = null;
-
-let chatSending = false;
-let deliveryActionPending = false;
 
 let entregasEmpresaAtuais = [];
 let entregaAcompanhamentoId = null;
 
+let entregasMotoristaAtuais = [];
+let chatEntregaAtivaId = null;
+let unsubscribeChat = null;
+let chatRenderToken = 0;
+let chatEnviando = false;
+
 const miniMapsInstances = new Map();
 const geocodeCache = new Map();
+const rotaCache = new Map();
+const perfilCache = new Map();
+
+let previewMap = null;
 
 let authStateInitialized = false;
+let authBloqueado = false; // ignora o listener durante login/cadastro
 let trackingRenderToken = 0;
+let historicoRenderToken = 0;
+let enriquecimentoToken = 0;
+
+let geocodeQueue = Promise.resolve();
+let ultimaConsultaGeocode = 0;
+
+let timerPreviewPreco = null;
+let precoPreviewToken = 0;
+
+let deliveryActionPending = false;
+
+const INTERVALO_GEOCODE = 1200;
+
+// =====================================
+// CONFIGURAÇÃO DE PREÇOS
+// =====================================
+
+const PRECO_CONFIG = {
+    taxaBase: 6.00,
+    valorPorKm: 2.20,
+    valorMinimo: 8.50
+};
 
 // =====================================
 // UTILITÁRIOS
@@ -111,16 +157,24 @@ function escaparHTML(valor) {
     })[caractere]);
 }
 
-function obterData(timestamp) {
-    if (!timestamp || typeof timestamp.toDate !== 'function') {
-        return 'Data não disponível';
-    }
+// Aceita Timestamp do Firestore, Date ou string
+function paraData(valor) {
+    if (!valor) return null;
 
-    return timestamp.toDate().toLocaleString('pt-BR');
+    if (typeof valor.toDate === 'function') return valor.toDate();
+    if (valor instanceof Date) return valor;
+
+    const data = new Date(valor);
+    return Number.isNaN(data.getTime()) ? null : data;
 }
 
-function obterMilissegundos(timestamp) {
-    return timestamp?.toMillis?.() || 0;
+function obterData(valor) {
+    const data = paraData(valor);
+    return data ? data.toLocaleString('pt-BR') : 'Data não disponível';
+}
+
+function obterMilissegundos(valor) {
+    return paraData(valor)?.getTime() || 0;
 }
 
 function normalizarStatus(status) {
@@ -135,8 +189,6 @@ function formatarStatus(status) {
         pendente: 'Aguardando entregador',
         aceita: 'Aceita',
         em_andamento: 'Em trânsito',
-        em_transito: 'Em trânsito',
-        coletado: 'Coletada',
         concluida: 'Concluída',
         cancelada: 'Cancelada'
     };
@@ -145,18 +197,10 @@ function formatarStatus(status) {
 }
 
 function nomeUsuario() {
-    return currentUserData?.name ||
-        currentUserData?.nome ||
+    return currentUserData?.nome ||
         currentUser?.displayName ||
         currentUser?.email ||
         'Usuário';
-}
-
-function telefoneUsuario() {
-    return currentUserData?.telefone ||
-        currentUserData?.phone ||
-        currentUserData?.celular ||
-        '';
 }
 
 function pararListener(listener) {
@@ -168,6 +212,473 @@ function pararListener(listener) {
 function isEntregaEmAndamento(status) {
     const st = normalizarStatus(status);
     return st !== 'concluida' && st !== 'cancelada';
+}
+
+function formatarMoedaBR(valor) {
+    return Number(valor || 0).toLocaleString('pt-BR', {
+        style: 'currency',
+        currency: 'BRL'
+    });
+}
+
+function somenteDigitos(valor) {
+    return String(valor || '').replace(/\D/g, '');
+}
+
+function rotuloEntrega(entrega) {
+    return `#${String(entrega.id_entrega || '').slice(0, 6).toUpperCase()}`;
+}
+
+function timestampServidor() {
+    return firebase.firestore.FieldValue.serverTimestamp();
+}
+
+// =====================================
+// PERFIS (coleções empresa / entregador)
+// =====================================
+
+async function carregarPerfil(uid) {
+    const [empresaSnap, entregadorSnap] = await Promise.all([
+        db.collection(COL.empresa).doc(uid).get(),
+        db.collection(COL.entregador).doc(uid).get()
+    ]);
+
+    if (empresaSnap.exists) {
+        return { role: 'vendor', data: { id_empresa: empresaSnap.id, ...empresaSnap.data() } };
+    }
+
+    if (entregadorSnap.exists) {
+        return { role: 'driver', data: { id_entregador: entregadorSnap.id, ...entregadorSnap.data() } };
+    }
+
+    return null;
+}
+
+async function obterPerfilPublico(colecao, id) {
+    if (!id) return null;
+
+    const chave = `${colecao}/${id}`;
+
+    if (perfilCache.has(chave)) return perfilCache.get(chave);
+
+    try {
+        const snap = await db.collection(colecao).doc(id).get();
+        const dados = snap.exists ? snap.data() : null;
+
+        perfilCache.set(chave, dados);
+
+        return dados;
+
+    } catch (error) {
+        console.warn('Não foi possível ler o perfil:', chave, error);
+        return null;
+    }
+}
+
+// Acrescenta nome/telefone de quem está do outro lado da entrega
+async function enriquecerEntregas(lista) {
+    await Promise.all(lista.map(async entrega => {
+        const [empresa, entregador] = await Promise.all([
+            currentRole === 'driver'
+                ? obterPerfilPublico(COL.empresa, entrega.id_empresa)
+                : Promise.resolve(currentUserData),
+            entrega.id_entregador
+                ? obterPerfilPublico(COL.entregador, entrega.id_entregador)
+                : Promise.resolve(null)
+        ]);
+
+        entrega.empresa_nome = empresa?.nome || '';
+        entrega.entregador_nome = entregador?.nome || '';
+        entrega.entregador_telefone = entregador?.telefone || '';
+    }));
+
+    return lista;
+}
+
+// =====================================
+// CEP (ViaCEP)
+// =====================================
+
+const cepCache = new Map();
+const cepDados = { pickup: null, delivery: null };
+
+function formatarCEP(valor) {
+    const d = somenteDigitos(valor).slice(0, 8);
+    return d.length > 5 ? `${d.slice(0, 5)}-${d.slice(5)}` : d;
+}
+
+async function consultarCEP(cep) {
+    const digitos = somenteDigitos(cep);
+
+    if (digitos.length !== 8) return null;
+    if (cepCache.has(digitos)) return cepCache.get(digitos);
+
+    const resposta = await fetch(`https://viacep.com.br/ws/${digitos}/json/`);
+
+    if (!resposta.ok) throw new Error(`HTTP ${resposta.status}`);
+
+    const dados = await resposta.json();
+
+    if (dados.erro) return null;
+
+    cepCache.set(digitos, dados);
+
+    return dados;
+}
+
+function montarEnderecoPorCEP(prefixo) {
+    const dados = cepDados[prefixo];
+    if (!dados) return '';
+
+    const numero = elemento(`${prefixo}-number`)?.value.trim() || '';
+
+    const rua = [dados.logradouro, numero].filter(Boolean).join(', ');
+
+    const partes = [
+        rua,
+        dados.bairro,
+        [dados.localidade, dados.uf].filter(Boolean).join(' - ')
+    ].filter(Boolean);
+
+    return partes.join(', ');
+}
+
+function atualizarEnderecoDoCEP(prefixo) {
+    const campo = elemento(`${prefixo}-address`);
+    if (campo) campo.value = montarEnderecoPorCEP(prefixo);
+}
+
+function statusCEP(prefixo, mensagem) {
+    const el = elemento(`${prefixo}-cep-status`);
+    if (el) el.textContent = mensagem;
+}
+
+async function tratarCEP(prefixo) {
+    const campo = elemento(`${prefixo}-cep`);
+    if (!campo) return;
+
+    campo.value = formatarCEP(campo.value);
+    marcarCampoInvalido(`${prefixo}-cep`, false);
+
+    const digitos = somenteDigitos(campo.value);
+
+    cepDados[prefixo] = null;
+    atualizarEnderecoDoCEP(prefixo);
+
+    if (digitos.length < 8) {
+        statusCEP(prefixo, '');
+        atualizarPreviaPreco();
+        return;
+    }
+
+    statusCEP(prefixo, 'Buscando CEP...');
+
+    try {
+        const dados = await consultarCEP(digitos);
+
+        if (somenteDigitos(campo.value) !== digitos) return;
+
+        if (!dados) {
+            marcarCampoInvalido(`${prefixo}-cep`, true);
+            statusCEP(prefixo, 'CEP não encontrado.');
+            atualizarPreviaPreco();
+            return;
+        }
+
+        cepDados[prefixo] = dados;
+        atualizarEnderecoDoCEP(prefixo);
+
+        statusCEP(
+            prefixo,
+            [dados.logradouro, dados.bairro, `${dados.localidade} - ${dados.uf}`]
+                .filter(Boolean).join(', ')
+        );
+
+        atualizarPreviaPreco();
+
+    } catch (error) {
+        console.error('Erro ao consultar CEP:', error);
+        statusCEP(prefixo, 'Não foi possível consultar o CEP. Verifique a conexão.');
+    }
+}
+
+// =====================================
+// ROTA REAL (OSRM)
+// =====================================
+
+async function consultarRotaOSRM(origem, destino) {
+    const chave = `${origem.join(',')}|${destino.join(',')}`;
+
+    if (rotaCache.has(chave)) return rotaCache.get(chave);
+
+    const [lat1, lon1] = origem;
+    const [lat2, lon2] = destino;
+
+    const url =
+        `https://router.project-osrm.org/route/v1/driving/` +
+        `${lon1},${lat1};${lon2},${lat2}` +
+        `?overview=full&geometries=geojson&alternatives=false&steps=false`;
+
+    const resposta = await fetch(url);
+
+    if (!resposta.ok) {
+        throw new Error(`Erro ao consultar rota: HTTP ${resposta.status}`);
+    }
+
+    const dados = await resposta.json();
+
+    if (
+        dados.code !== 'Ok' ||
+        !Array.isArray(dados.routes) ||
+        !dados.routes.length
+    ) {
+        throw new Error('Nenhuma rota de carro foi encontrada.');
+    }
+
+    const rota = dados.routes[0];
+
+    const resultado = {
+        distanciaKm: Number((rota.distance / 1000).toFixed(2)),
+        duracaoMin: Math.round(rota.duration / 60),
+        linha: rota.geometry.coordinates.map(([lon, lat]) => [lat, lon])
+    };
+
+    rotaCache.set(chave, resultado);
+
+    return resultado;
+}
+
+// =====================================
+// SISTEMA DE PREÇO (gera distancia_km e valor)
+// =====================================
+
+async function calcularPrecoEntrega(retirada, destino) {
+    const [coordRetirada, coordDestino] = await Promise.all([
+        geocodificarEndereco(retirada),
+        geocodificarEndereco(destino)
+    ]);
+
+    if (!coordRetirada || !coordDestino) {
+        return {
+            ok: false,
+            coordRetirada,
+            coordDestino,
+            erro: 'Não foi possível localizar um dos endereços. Confira os endereços e tente novamente.'
+        };
+    }
+
+    try {
+        const rota = await consultarRotaOSRM(coordRetirada, coordDestino);
+
+        const custoDistancia = rota.distanciaKm * PRECO_CONFIG.valorPorKm;
+        const bruto = PRECO_CONFIG.taxaBase + custoDistancia;
+
+        const valor = Number(Math.max(PRECO_CONFIG.valorMinimo, bruto).toFixed(2));
+
+        return {
+            ok: true,
+            distanciaKm: rota.distanciaKm,
+            duracaoMin: rota.duracaoMin,
+            linhaRota: rota.linha,
+            custoDistancia,
+            minimoAplicado: bruto < PRECO_CONFIG.valorMinimo,
+            valor,
+            valorFormatado: formatarMoedaBR(valor),
+            coordRetirada,
+            coordDestino
+        };
+
+    } catch (error) {
+        console.error('Erro ao calcular rota:', error);
+
+        return {
+            ok: false,
+            coordRetirada,
+            coordDestino,
+            erro: 'Não foi possível calcular a rota de carro. Tente novamente.'
+        };
+    }
+}
+
+// =====================================
+// PRÉVIA DA ROTA E DO PREÇO NO FORMULÁRIO
+// =====================================
+
+function garantirPainelPreco() {
+    return elemento('delivery-price-preview');
+}
+
+function mensagemPadraoPreview() {
+    return `
+        <h3>Estimativa do valor da entrega</h3>
+        <p>Informe o CEP e o número de retirada e de destino para calcular a distância e o preço.</p>
+    `;
+}
+
+function removerMapaPreview() {
+    if (previewMap) {
+        try {
+            previewMap.remove();
+        } catch (error) {
+            console.warn('Erro ao remover mapa da prévia:', error);
+        }
+
+        previewMap = null;
+    }
+}
+
+function desenharMapaPreview(calculo) {
+    removerMapaPreview();
+
+    const container = elemento('preview-map');
+
+    if (!container || typeof L === 'undefined') return;
+
+    previewMap = L.map(container, { scrollWheelZoom: false });
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(previewMap);
+
+    const linha = L.polyline(calculo.linhaRota, {
+        color: '#16784B',
+        weight: 5,
+        opacity: 0.9
+    }).addTo(previewMap);
+
+    L.circleMarker(calculo.coordRetirada, {
+        radius: 8,
+        color: '#105c38',
+        fillColor: '#16784B',
+        fillOpacity: 1
+    }).bindTooltip('Retirada').addTo(previewMap);
+
+    L.circleMarker(calculo.coordDestino, {
+        radius: 8,
+        color: '#0f241a',
+        fillColor: '#a83232',
+        fillOpacity: 1
+    }).bindTooltip('Destino').addTo(previewMap);
+
+    previewMap.fitBounds(linha.getBounds(), { padding: [30, 30] });
+
+    setTimeout(() => previewMap?.invalidateSize(), 150);
+}
+
+function atualizarPreviaPreco() {
+    clearTimeout(timerPreviewPreco);
+
+    const token = ++precoPreviewToken;
+
+    timerPreviewPreco = setTimeout(async () => {
+        const preview = garantirPainelPreco();
+        if (!preview) return;
+
+        const retirada = elemento('pickup-address')?.value.trim() || '';
+        const destino = elemento('delivery-address')?.value.trim() || '';
+
+        removerMapaPreview();
+
+        if (!cepDados.pickup || !cepDados.delivery || retirada.length < 6 || destino.length < 6) {
+            preview.innerHTML = mensagemPadraoPreview();
+            return;
+        }
+
+        preview.innerHTML = `
+            <h3>Estimativa do valor da entrega</h3>
+            <p>Calculando rota e valor da entrega...</p>
+        `;
+
+        const calculo = await calcularPrecoEntrega(retirada, destino);
+
+        if (token !== precoPreviewToken) return;
+
+        if (!calculo.ok) {
+            preview.innerHTML = `
+                <h3>Estimativa do valor da entrega</h3>
+                <p>${escaparHTML(calculo.erro)}</p>
+            `;
+            return;
+        }
+
+        preview.innerHTML = `
+            <h3>Estimativa do valor da entrega</h3>
+            <p><strong>Rota:</strong> CEP ${escaparHTML(elemento('pickup-cep')?.value || '')} → CEP ${escaparHTML(elemento('delivery-cep')?.value || '')}</p>
+            <p><strong>Distância pela rota de carro:</strong> ${calculo.distanciaKm.toFixed(2)} km</p>
+            <p><strong>Tempo estimado:</strong> ${calculo.duracaoMin} min</p>
+            <p><strong>Taxa base:</strong> ${formatarMoedaBR(PRECO_CONFIG.taxaBase)}</p>
+            <p><strong>Distância (${calculo.distanciaKm.toFixed(2)} km × ${formatarMoedaBR(PRECO_CONFIG.valorPorKm)}):</strong> ${formatarMoedaBR(calculo.custoDistancia)}</p>
+            ${calculo.minimoAplicado ? `<p><em>Valor mínimo de ${formatarMoedaBR(PRECO_CONFIG.valorMinimo)} aplicado.</em></p>` : ''}
+            <p class="delivery-price-total"><strong>Total estimado: ${calculo.valorFormatado}</strong></p>
+            <div id="preview-map" class="route-preview-map"
+                 role="img" aria-label="Mapa com a rota entre retirada e destino"></div>
+        `;
+
+        desenharMapaPreview(calculo);
+
+        anunciarLeitorTela(
+            `Distância ${calculo.distanciaKm.toFixed(2)} quilômetros. Valor estimado ${calculo.valorFormatado}.`
+        );
+    }, 800);
+}
+
+// =====================================
+// HTML DO PREÇO (campos distancia_km e valor)
+// =====================================
+
+function renderizarPrecoEntregaHTML(entrega) {
+    if (
+        entrega.valor === undefined ||
+        entrega.valor === null ||
+        !Number.isFinite(Number(entrega.valor))
+    ) {
+        return '';
+    }
+
+    const distancia = Number(entrega.distancia_km || 0);
+
+    return `
+        <div class="delivery-price-info">
+            <p>
+                <strong>Distância:</strong>
+                ${distancia.toFixed(2)} km
+            </p>
+
+            <p class="delivery-price-total">
+                <strong>Valor da entrega:</strong>
+                ${escaparHTML(formatarMoedaBR(entrega.valor))}
+            </p>
+
+            ${entrega.forma_pagamento ? `<p><strong>Pagamento:</strong> ${escaparHTML(entrega.forma_pagamento)}</p>` : ''}
+        </div>
+    `;
+}
+
+function renderizarPrecoDestaqueHTML(entrega) {
+    const valido =
+        entrega.valor !== undefined &&
+        entrega.valor !== null &&
+        Number.isFinite(Number(entrega.valor));
+
+    if (!valido) {
+        return `
+            <p class="delivery-price-badge sem-preco">
+                <span>Valor</span>
+                <strong>Não informado</strong>
+            </p>
+        `;
+    }
+
+    const distancia = Number(entrega.distancia_km || 0);
+
+    return `
+        <p class="delivery-price-badge">
+            <span>Valor da entrega</span>
+            <strong>${escaparHTML(formatarMoedaBR(entrega.valor))}</strong>
+            ${distancia ? `<small>${distancia.toFixed(2)} km • ${escaparHTML(entrega.tipo_veiculo || '')}</small>` : ''}
+        </p>
+    `;
 }
 
 // =====================================
@@ -215,6 +726,17 @@ function selectRegisterRole(role) {
     vendor.setAttribute('aria-pressed', String(role === 'vendor'));
     driver.setAttribute('aria-pressed', String(role === 'driver'));
 
+    // Campos específicos de cada tabela
+    const camposEmpresa = elemento('register-company-fields');
+    const camposEntregador = elemento('register-driver-fields');
+    const rotuloDocumento = elemento('register-document-label');
+
+    if (camposEmpresa) camposEmpresa.hidden = role !== 'vendor';
+    if (camposEntregador) camposEntregador.hidden = role !== 'driver';
+    if (rotuloDocumento) {
+        rotuloDocumento.textContent = role === 'vendor' ? 'CNPJ' : 'CPF';
+    }
+
     anunciarLeitorTela(
         role === 'vendor'
             ? 'Perfil de cadastro selecionado: Empresa.'
@@ -229,10 +751,7 @@ function selectRegisterRole(role) {
 async function doLogin() {
     limparFeedback('auth-feedback');
 
-    limparErrosCampos([
-        'login-email',
-        'login-password'
-    ]);
+    limparErrosCampos(['login-email', 'login-password']);
 
     const email = elemento('login-email')?.value.trim() || '';
     const password = elemento('login-password')?.value || '';
@@ -258,43 +777,30 @@ async function doLogin() {
         return;
     }
 
+    authBloqueado = true;
+
     try {
         const result = await auth.signInWithEmailAndPassword(email, password);
 
         currentUser = result.user;
 
-        const userDoc = await db.collection('users')
-            .doc(currentUser.uid)
-            .get();
+        const perfil = await carregarPerfil(currentUser.uid);
 
-        if (!userDoc.exists) {
+        if (!perfil) {
             throw new Error('Perfil do usuário não encontrado no banco de dados.');
         }
 
-        const userData = userDoc.data();
-
-        if (!['vendor', 'driver'].includes(userData.role)) {
-            throw new Error('Perfil cadastrado inválido.');
-        }
-
-        if (userData.role !== currentRole) {
-            const profile = userData.role === 'vendor'
-                ? 'Empresa'
-                : 'Entregador';
-
-            await auth.signOut();
-
-            currentUser = null;
-            currentUserData = null;
+        if (perfil.role !== currentRole) {
+            const nomePerfil = perfil.role === 'vendor' ? 'Empresa' : 'Entregador';
 
             throw new Error(
-                `Esta conta pertence ao perfil ${profile}. Selecione o perfil correto.`
+                `Esta conta pertence ao perfil ${nomePerfil}. Selecione o perfil correto.`
             );
         }
 
-        currentUserData = userData;
+        currentUserData = perfil.data;
 
-        abrirAplicacao(userData);
+        abrirAplicacao();
 
     } catch (error) {
         console.error('Erro no login:', error);
@@ -319,6 +825,9 @@ async function doLogin() {
             mensagens[error.code] || error.message || 'Não foi possível entrar.',
             'error'
         );
+
+    } finally {
+        authBloqueado = false;
     }
 }
 
@@ -326,11 +835,8 @@ async function doLogin() {
 // ABRIR APLICAÇÃO
 // =====================================
 
-function abrirAplicacao(userData) {
-    if (!usuarioAutenticado()) return;
-
-    currentRole = userData.role;
-    currentUserData = userData;
+function abrirAplicacao() {
+    if (!usuarioAutenticado() || !currentUserData) return;
 
     limparFeedback('auth-feedback');
     limparFeedback('app-feedback');
@@ -353,111 +859,52 @@ function abrirAplicacao(userData) {
         userName.textContent = nomeUsuario();
     }
 
-    chatReturnView = null;
-
     if (currentRole === 'vendor') {
         if (title) title.textContent = 'Painel da Empresa';
-
-        if (subtitle) {
-            subtitle.textContent = 'Gerencie e acompanhe seus pedidos.';
-        }
+        if (subtitle) subtitle.textContent = 'Gerencie e acompanhe seus pedidos.';
 
         navList.innerHTML = `
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-vendor-dash"
-                    onclick="navigateApp('sub-vendor-dash')">
-                    Dashboard
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-vendor-dash"
+                onclick="navigateApp('sub-vendor-dash')">Dashboard</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-vendor-new"
-                    onclick="navigateApp('sub-vendor-new')">
-                    Nova Solicitação
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-vendor-new"
+                onclick="navigateApp('sub-vendor-new')">Nova Solicitação</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-vendor-track"
-                    onclick="navigateApp('sub-vendor-track')">
-                    Acompanhamento
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-vendor-track"
+                onclick="navigateApp('sub-vendor-track')">Acompanhamento</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-chat-list"
-                    onclick="abrirListaConversas()">
-                    Conversas
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-chat"
+                onclick="navigateApp('sub-chat')">Chat</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-history"
-                    onclick="navigateApp('sub-history')">
-                    Histórico
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-history"
+                onclick="navigateApp('sub-history')">Histórico</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    onclick="logout()">
-                    Sair
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" onclick="logout()">Sair</button></li>
         `;
 
         navigateApp('sub-vendor-dash');
 
     } else {
         if (title) title.textContent = 'Entregas Disponíveis';
-
-        if (subtitle) {
-            subtitle.textContent = 'Acompanhe suas solicitações.';
-        }
+        if (subtitle) subtitle.textContent = 'Acompanhe suas solicitações.';
 
         navList.innerHTML = `
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-driver-dash"
-                    onclick="navigateApp('sub-driver-dash')">
-                    Minhas Entregas
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-driver-dash"
+                onclick="navigateApp('sub-driver-dash')">Minhas Entregas</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-chat-list"
-                    onclick="abrirListaConversas()">
-                    Conversas
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-chat"
+                onclick="navigateApp('sub-chat')">Chat</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    data-target="sub-history"
-                    onclick="navigateApp('sub-history')">
-                    Histórico
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" data-target="sub-history"
+                onclick="navigateApp('sub-history')">Histórico</button></li>
 
-            <li>
-                <button type="button" class="nav-btn"
-                    onclick="logout()">
-                    Sair
-                </button>
-            </li>
+            <li><button type="button" class="nav-btn" onclick="logout()">Sair</button></li>
         `;
 
         navigateApp('sub-driver-dash');
     }
 
     observarEntregas();
-    observarHistorico();
 
     elemento('main-content')?.focus();
 }
@@ -471,6 +918,9 @@ function iniciarAutenticacao() {
     authStateInitialized = true;
 
     auth.onAuthStateChanged(async user => {
+        // Login e cadastro controlam o próprio fluxo
+        if (authBloqueado) return;
+
         if (!user) {
             currentUser = null;
             currentUserData = null;
@@ -482,13 +932,9 @@ function iniciarAutenticacao() {
             if (login) login.hidden = false;
 
             pararObservacaoEntregas();
-            pararListener(historyUnsubscribe);
-            pararListener(chatUnsubscribe);
-
-            historyUnsubscribe = null;
-            chatUnsubscribe = null;
-
+            pararChat();
             limparMiniMapas();
+            removerMapaPreview();
 
             return;
         }
@@ -496,37 +942,28 @@ function iniciarAutenticacao() {
         currentUser = user;
 
         try {
-            const doc = await db.collection('users')
-                .doc(user.uid)
-                .get();
+            const perfil = await carregarPerfil(user.uid);
 
-            if (!doc.exists) {
+            if (!perfil) {
                 throw new Error('Perfil do usuário não encontrado.');
             }
 
-            const data = doc.data();
+            currentUserData = perfil.data;
+            currentRole = perfil.role;
 
-            if (!['vendor', 'driver'].includes(data.role)) {
-                throw new Error('Perfil de usuário inválido.');
-            }
-
-            currentUserData = data;
-            currentRole = data.role;
-
-            abrirAplicacao(data);
+            abrirAplicacao();
 
         } catch (error) {
-            console.error('Erro ao restaurar sessão:', error);
+            console.warn('Falha temporária ao restaurar sessão:', error);
 
-            currentUser = null;
-            currentUserData = null;
-
-            await auth.signOut().catch(console.error);
-
-            exibirFeedback(
-                'auth-feedback',
-                'Não foi possível restaurar sua sessão. Faça login novamente.'
-            );
+            if (!auth.currentUser) {
+                currentUser = null;
+                currentUserData = null;
+                exibirFeedback(
+                    'auth-feedback',
+                    'Não foi possível restaurar sua sessão. Faça login novamente.'
+                );
+            }
         }
     });
 }
@@ -542,34 +979,12 @@ function atualizarCabecalho(viewId) {
     if (!title || !subtitle) return;
 
     const cabecalhos = {
-        'sub-vendor-dash': [
-            'Painel da Empresa',
-            'Gerencie e acompanhe seus pedidos.'
-        ],
-        'sub-vendor-new': [
-            'Nova Solicitação',
-            'Cadastre uma nova entrega.'
-        ],
-        'sub-vendor-track': [
-            'Acompanhamento',
-            'Acompanhe suas entregas.'
-        ],
-        'sub-driver-dash': [
-            'Entregas Disponíveis',
-            'Acompanhe suas solicitações.'
-        ],
-        'sub-chat-list': [
-            'Conversas',
-            'Consulte suas conversas.'
-        ],
-        'sub-chat': [
-            'Chat da entrega',
-            'Conversa entre empresa e entregador.'
-        ],
-        'sub-history': [
-            'Histórico de Entregas',
-            'Consulte suas entregas concluídas.'
-        ]
+        'sub-vendor-dash': ['Painel da Empresa', 'Gerencie e acompanhe seus pedidos.'],
+        'sub-vendor-new': ['Nova Solicitação', 'Cadastre uma nova entrega.'],
+        'sub-vendor-track': ['Acompanhamento', 'Acompanhe suas entregas.'],
+        'sub-driver-dash': ['Entregas Disponíveis', 'Acompanhe suas solicitações.'],
+        'sub-chat': ['Chat da Entrega', 'Converse em tempo real sobre suas entregas ativas.'],
+        'sub-history': ['Histórico de Entregas', 'Consulte suas entregas concluídas.']
     };
 
     const dados = cabecalhos[viewId];
@@ -587,6 +1002,10 @@ function atualizarCabecalho(viewId) {
 function navigateApp(viewId) {
     limparFeedback('app-feedback');
 
+    if (viewId === 'sub-chat') {
+        garantirEstruturaChat();
+    }
+
     const target = elemento(viewId);
 
     if (!target || !target.classList.contains('view')) {
@@ -596,6 +1015,10 @@ function navigateApp(viewId) {
 
     if (viewId !== 'sub-vendor-track') {
         limparMiniMapas();
+    }
+
+    if (viewId !== 'sub-vendor-new') {
+        removerMapaPreview();
     }
 
     document.querySelectorAll('.main-content .view').forEach(view => {
@@ -613,6 +1036,14 @@ function navigateApp(viewId) {
                 entregasEmpresaAtuais,
                 entregaAcompanhamentoId
             );
+        }
+
+        if (viewId === 'sub-vendor-new') {
+            atualizarPreviaPreco();
+        }
+
+        if (viewId === 'sub-chat') {
+            renderizarListaChats();
         }
     });
 
@@ -685,7 +1116,7 @@ document.addEventListener('keydown', event => {
 });
 
 // =====================================
-// LOGIN / CADASTRO
+// LOGIN / CADASTRO (ABAS)
 // =====================================
 
 function showAuthForm(form) {
@@ -715,10 +1146,15 @@ function showAuthForm(form) {
         registerTab.setAttribute('aria-selected', String(isRegister));
         registerTab.setAttribute('tabindex', isRegister ? '0' : '-1');
     }
+
+    if (isRegister) selectRegisterRole(registerRole);
 }
 
 // =====================================
 // CADASTRO
+// empresa:    id_empresa, cnpj, nome, email, telefone, endereco
+// entregador: id_entregador, cpf, nome, email, telefone,
+//             tipo_veiculo, placa_veiculo
 // =====================================
 
 async function doRegister() {
@@ -726,20 +1162,30 @@ async function doRegister() {
 
     const ids = [
         'register-name',
+        'register-document',
         'register-email',
         'register-password',
-        'register-confirm-password'
+        'register-confirm-password',
+        'register-address',
+        'register-vehicle-type',
+        'register-vehicle-plate',
+        'register-phone'
     ];
 
     limparErrosCampos(ids);
 
-    const name = elemento('register-name')?.value.trim() || '';
+    const ehEmpresa = registerRole === 'vendor';
+
+    const nome = elemento('register-name')?.value.trim() || '';
+    const documento = somenteDigitos(elemento('register-document')?.value);
     const email = elemento('register-email')?.value.trim() || '';
     const password = elemento('register-password')?.value || '';
     const confirmPassword = elemento('register-confirm-password')?.value || '';
+    const telefone = elemento('register-phone')?.value.trim() || '';
 
     const campos = [
-        ['register-name', name, 'Informe seu nome completo.'],
+        ['register-name', nome, ehEmpresa ? 'Informe o nome da empresa.' : 'Informe seu nome completo.'],
+        ['register-document', documento, ehEmpresa ? 'Informe o CNPJ.' : 'Informe o CPF.'],
         ['register-email', email, 'Informe seu e-mail.'],
         ['register-password', password, 'Informe uma senha.'],
         ['register-confirm-password', confirmPassword, 'Confirme sua senha.']
@@ -752,6 +1198,31 @@ async function doRegister() {
             elemento(id)?.focus();
             return;
         }
+    }
+
+    const tamanhoDocumento = ehEmpresa ? 14 : 11;
+
+    if (documento.length !== tamanhoDocumento) {
+        marcarCampoInvalido('register-document', true);
+        exibirFeedback(
+            'auth-feedback',
+            ehEmpresa ? 'O CNPJ deve ter 14 dígitos.' : 'O CPF deve ter 11 dígitos.'
+        );
+        elemento('register-document')?.focus();
+        return;
+    }
+
+    // Limites das colunas: nome e email VARCHAR(100), telefone VARCHAR(20)
+    if (nome.length > 100 || email.length > 100) {
+        marcarCampoInvalido(nome.length > 100 ? 'register-name' : 'register-email', true);
+        exibirFeedback('auth-feedback', 'Nome e e-mail aceitam no máximo 100 caracteres.');
+        return;
+    }
+
+    if (telefone.length > 20) {
+        marcarCampoInvalido('register-phone', true);
+        exibirFeedback('auth-feedback', 'O telefone aceita no máximo 20 caracteres.');
+        return;
     }
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -775,42 +1246,111 @@ async function doRegister() {
         return;
     }
 
+    // Campos específicos de cada tabela
+    const extras = {};
+
+    if (ehEmpresa) {
+        const endereco = elemento('register-address')?.value.trim() || '';
+
+        if (endereco.length > 200) {
+            marcarCampoInvalido('register-address', true);
+            exibirFeedback('auth-feedback', 'O endereço aceita no máximo 200 caracteres.');
+            elemento('register-address')?.focus();
+            return;
+        }
+
+        extras.endereco = endereco || null;
+
+    } else {
+        const tipoVeiculo = elemento('register-vehicle-type')?.value.trim() || '';
+        const placa = elemento('register-vehicle-plate')?.value.trim().toUpperCase() || '';
+
+        if (!tipoVeiculo) {
+            marcarCampoInvalido('register-vehicle-type', true);
+            exibirFeedback('auth-feedback', 'Informe o tipo de veículo.');
+            elemento('register-vehicle-type')?.focus();
+            return;
+        }
+
+        if (tipoVeiculo.length > 20 || placa.length > 10) {
+            marcarCampoInvalido(
+                tipoVeiculo.length > 20 ? 'register-vehicle-type' : 'register-vehicle-plate',
+                true
+            );
+            exibirFeedback('auth-feedback', 'Tipo de veículo (máx. 20) ou placa (máx. 10) inválidos.');
+            return;
+        }
+
+        extras.tipo_veiculo = tipoVeiculo;
+        extras.placa_veiculo = placa || null; // placa pode ser NULL
+    }
+
     let createdUser = null;
 
+    authBloqueado = true;
+
     try {
-        const result = await auth.createUserWithEmailAndPassword(
-            email,
-            password
-        );
+        const result = await auth.createUserWithEmailAndPassword(email, password);
 
         createdUser = result.user;
 
-        await createdUser.updateProfile({
-            displayName: name
-        });
+        await createdUser.updateProfile({ displayName: nome });
 
-        const telefone = elemento('register-phone')?.value.trim() || '';
+        const colecao = ehEmpresa ? COL.empresa : COL.entregador;
+        const campoDocumento = ehEmpresa ? 'cnpj' : 'cpf';
 
-        await db.collection('users')
-            .doc(createdUser.uid)
-            .set({
-                name,
+        const perfilRef = db.collection(colecao).doc(createdUser.uid);
+
+        // UNIQUE de cnpj/cpf: documento "trava" gravado na mesma transação
+        const travaRef = db.collection(COL.unicos).doc(`${campoDocumento}_${documento}`);
+
+        const dadosPerfil = ehEmpresa
+            ? {
+                id_empresa: createdUser.uid,
+                cnpj: documento,
+                nome,
                 email,
-                telefone,
-                role: registerRole,
-                createdAt: firebase.firestore.FieldValue.serverTimestamp()
-            });
+                telefone: telefone || null,
+                ...extras
+            }
+            : {
+                id_entregador: createdUser.uid,
+                cpf: documento,
+                nome,
+                email,
+                telefone: telefone || null,
+                ...extras
+            };
+
+        await db.runTransaction(async transaction => {
+            const trava = await transaction.get(travaRef);
+
+            if (trava.exists) {
+                const erro = new Error(
+                    ehEmpresa
+                        ? 'Este CNPJ já está cadastrado.'
+                        : 'Este CPF já está cadastrado.'
+                );
+                erro.code = 'app/documento-duplicado';
+                throw erro;
+            }
+
+            transaction.set(travaRef, { uid: createdUser.uid });
+            transaction.set(perfilRef, dadosPerfil);
+        });
 
         await auth.signOut();
 
         currentUser = null;
         currentUserData = null;
 
-        const mensagem = registerRole === 'vendor'
+        const mensagem = ehEmpresa
             ? 'Conta de empresa criada com sucesso! Faça login.'
             : 'Conta de entregador criada com sucesso! Faça login.';
 
         showAuthForm('login');
+
+        selectRole(registerRole);
 
         if (elemento('login-email')) {
             elemento('login-email').value = email;
@@ -829,35 +1369,37 @@ async function doRegister() {
     } catch (error) {
         console.error('Erro no cadastro:', error);
 
+        // Desfaz a conta criada no Authentication se o perfil não foi salvo
+        if (createdUser) {
+            await createdUser.delete().catch(async () => {
+                await auth.signOut().catch(console.error);
+            });
+        }
+
         const mensagens = {
             'auth/email-already-in-use': 'Este e-mail já está cadastrado.',
             'auth/invalid-email': 'O e-mail informado é inválido.',
             'auth/weak-password': 'A senha é muito fraca.',
-            'auth/network-request-failed': 'Erro de conexão. Verifique sua internet.'
+            'auth/network-request-failed': 'Erro de conexão. Verifique sua internet.',
+            'app/documento-duplicado': error.message
         };
-
-        if (createdUser && auth.currentUser) {
-            await auth.signOut().catch(console.error);
-
-            exibirFeedback(
-                'auth-feedback',
-                'Não foi possível salvar o perfil no banco de dados. Entre em contato com o suporte.',
-                'error'
-            );
-
-            return;
-        }
 
         exibirFeedback(
             'auth-feedback',
-            mensagens[error.code] || error.message || 'Não foi possível criar a conta.',
+            mensagens[error.code] ||
+                (createdUser
+                    ? 'Não foi possível salvar o perfil no banco de dados. Tente novamente.'
+                    : error.message || 'Não foi possível criar a conta.'),
             'error'
         );
+
+    } finally {
+        authBloqueado = false;
     }
 }
 
 // =====================================
-// PUBLICAR ENTREGA
+// PUBLICAR ENTREGA (grava em entrega e historico_status)
 // =====================================
 
 async function publishDelivery() {
@@ -871,70 +1413,159 @@ async function publishDelivery() {
         return;
     }
 
+    if (deliveryActionPending) return;
+
     const campos = [
-        { id: 'pickup-address', label: 'Endereço de retirada' },
-        { id: 'delivery-address', label: 'Endereço de destino' },
-        { id: 'client-name', label: 'Nome do cliente' },
-        { id: 'client-phone', label: 'Telefone do cliente' }
+        { id: 'pickup-cep', label: 'CEP de retirada' },
+        { id: 'pickup-number', label: 'Número de retirada' },
+        { id: 'delivery-cep', label: 'CEP de destino' },
+        { id: 'delivery-number', label: 'Número de destino' }
     ];
 
-    limparErrosCampos(campos.map(campo => campo.id));
+    limparErrosCampos([
+        ...campos.map(campo => campo.id),
+        'delivery-vehicle',
+        'delivery-instructions'
+    ]);
 
     for (const campo of campos) {
         const input = elemento(campo.id);
 
         if (!input || !input.value.trim()) {
             marcarCampoInvalido(campo.id, true);
-            exibirFeedback(
-                'app-feedback',
-                `O campo "${campo.label}" é obrigatório.`
-            );
+            exibirFeedback('app-feedback', `O campo "${campo.label}" é obrigatório.`);
             input?.focus();
             return;
         }
     }
 
-    try {
-        const userDoc = await db.collection('users')
-            .doc(currentUser.uid)
-            .get();
+    if (!cepDados.pickup || !cepDados.delivery) {
+        const faltando = !cepDados.pickup ? 'pickup' : 'delivery';
+        marcarCampoInvalido(`${faltando}-cep`, true);
+        exibirFeedback('app-feedback', 'Informe um CEP válido de retirada e de destino.');
+        elemento(`${faltando}-cep`)?.focus();
+        return;
+    }
 
-        if (!userDoc.exists || userDoc.data().role !== 'vendor') {
-            throw new Error('Conta de empresa não autorizada.');
+    const retirada = elemento('pickup-address').value.trim();
+    const destino = elemento('delivery-address').value.trim();
+
+    // endereco_coleta / endereco_destino: VARCHAR(200)
+    if (retirada.length > 200 || destino.length > 200) {
+        exibirFeedback('app-feedback', 'Os endereços aceitam no máximo 200 caracteres.');
+        return;
+    }
+
+    const tipoVeiculo = elemento('delivery-vehicle')?.value || '';
+
+    if (!TIPOS_VEICULO.includes(tipoVeiculo)) {
+        marcarCampoInvalido('delivery-vehicle', true);
+        exibirFeedback('app-feedback', 'Selecione o tipo de veículo da entrega.');
+        elemento('delivery-vehicle')?.focus();
+        return;
+    }
+
+    // descricao: VARCHAR(255)
+    const descricao = elemento('delivery-instructions')?.value.trim() || '';
+
+    if (descricao.length > 255) {
+        marcarCampoInvalido('delivery-instructions', true);
+        exibirFeedback('app-feedback', 'A descrição aceita no máximo 255 caracteres.');
+        elemento('delivery-instructions')?.focus();
+        return;
+    }
+
+    // forma_pagamento: VARCHAR(30)
+    const formaPagamento = elemento('delivery-payment')?.value.trim() || '';
+
+    if (formaPagamento.length > 30) {
+        exibirFeedback('app-feedback', 'A forma de pagamento aceita no máximo 30 caracteres.');
+        return;
+    }
+
+    deliveryActionPending = true;
+
+    const botaoSubmit = elemento('new-delivery-form')?.querySelector(
+        'button[type="submit"], input[type="submit"]'
+    );
+
+    if (botaoSubmit) {
+        botaoSubmit.disabled = true;
+        botaoSubmit.dataset.originalText =
+            botaoSubmit.textContent || botaoSubmit.value || '';
+
+        if (botaoSubmit.tagName === 'BUTTON') {
+            botaoSubmit.textContent = 'Calculando e publicando...';
+        }
+    }
+
+    try {
+        exibirFeedback(
+            'app-feedback',
+            'Calculando a rota e o preço da entrega...',
+            'success'
+        );
+
+        const calculo = await calcularPrecoEntrega(retirada, destino);
+
+        if (!calculo.ok) {
+            marcarCampoInvalido('pickup-address', !calculo.coordRetirada);
+            marcarCampoInvalido('delivery-address', !calculo.coordDestino);
+
+            exibirFeedback('app-feedback', calculo.erro);
+            return;
         }
 
-        const userData = userDoc.data();
+        const entregaRef = db.collection(COL.entrega).doc();
+        const historicoRef = db.collection(COL.historico).doc();
 
-        const deliveryData = {
-            empresaId: currentUser.uid,
-            empresaNome: userData.name || userData.nome || nomeUsuario(),
+        const lote = db.batch();
 
-            retirada: elemento('pickup-address').value.trim(),
-            destino: elemento('delivery-address').value.trim(),
-            cliente: elemento('client-name').value.trim(),
-            telefone: elemento('client-phone').value.trim(),
-
-            instrucoes: elemento('delivery-instructions')?.value.trim() || '',
-
-            entregadorId: null,
-            entregadorNome: null,
-            entregadorTelefone: null,
-
+        lote.set(entregaRef, {
+            id_entrega: entregaRef.id,
+            id_empresa: currentUser.uid,
+            id_entregador: null,
+            endereco_coleta: retirada,
+            endereco_destino: destino,
+            descricao: descricao || null,
+            distancia_km: calculo.distanciaKm,
+            tipo_veiculo: tipoVeiculo,
+            valor: calculo.valor,
+            forma_pagamento: formaPagamento || null,
             status: 'pendente',
+            data_solicitacao: timestampServidor(),
+            data_aceite: null,
+            data_conclusao: null
+        });
 
-            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        };
+        lote.set(historicoRef, {
+            id_historico: historicoRef.id,
+            id_entrega: entregaRef.id,
+            status_anterior: null,
+            status_novo: 'pendente',
+            data_evento: timestampServidor()
+        });
 
-        await db.collection('deliveries').add(deliveryData);
+        await lote.commit();
 
         elemento('new-delivery-form')?.reset();
+        cepDados.pickup = null;
+        cepDados.delivery = null;
+        statusCEP('pickup', '');
+        statusCEP('delivery', '');
+
+        precoPreviewToken++;
+        clearTimeout(timerPreviewPreco);
+        removerMapaPreview();
+
+        const preview = elemento('delivery-price-preview');
+        if (preview) preview.innerHTML = mensagemPadraoPreview();
 
         navigateApp('sub-vendor-dash');
 
         exibirFeedback(
             'app-feedback',
-            'Entrega publicada com sucesso!',
+            `Entrega publicada! Distância: ${calculo.distanciaKm.toFixed(2)} km | Valor: ${calculo.valorFormatado}`,
             'success'
         );
 
@@ -945,16 +1576,32 @@ async function publishDelivery() {
             'app-feedback',
             'Não foi possível publicar a entrega: ' + error.message
         );
+
+    } finally {
+        deliveryActionPending = false;
+
+        if (botaoSubmit) {
+            botaoSubmit.disabled = false;
+
+            if (botaoSubmit.tagName === 'BUTTON') {
+                botaoSubmit.textContent =
+                    botaoSubmit.dataset.originalText || 'Publicar Chamado';
+            } else {
+                botaoSubmit.value =
+                    botaoSubmit.dataset.originalText || 'Publicar Chamado';
+            }
+        }
     }
 }
 
 // =====================================
-// ENCERRAR LISTENERS DE ENTREGAS
+// LISTENERS DE ENTREGAS (tempo real)
 // =====================================
 
 function pararObservacaoEntregas() {
     unsubscribeDeliveries.forEach(pararListener);
     unsubscribeDeliveries = [];
+    enriquecimentoToken++;
 }
 
 function observarEntregas() {
@@ -969,41 +1616,294 @@ function observarEntregas() {
     }
 }
 
-// =====================================
-// ENTREGAS DA EMPRESA
-// =====================================
+function documentoParaEntrega(doc) {
+    return { ...doc.data(), id_entrega: doc.id };
+}
+
+function ordenarEntregas(lista) {
+    return lista.sort((a, b) =>
+        obterMilissegundos(b.data_solicitacao) - obterMilissegundos(a.data_solicitacao)
+    );
+}
+
+// Completa nomes/telefones e atualiza todas as telas
+async function processarEntregas(lista) {
+    const token = ++enriquecimentoToken;
+
+    const completas = await enriquecerEntregas(lista);
+
+    // Descarta resultado antigo se chegou um mais novo (ou saiu da conta)
+    if (token !== enriquecimentoToken || !usuarioAutenticado()) return;
+
+    if (currentRole === 'vendor') {
+        renderizarEntregasEmpresa(completas);
+    } else {
+        entregadoresAtualizarLista(completas);
+        renderizarEntregasMotorista(completas);
+    }
+
+    if (elemento('sub-chat') && !elemento('sub-chat').hidden) {
+        renderizarListaChats();
+    }
+
+    renderizarHistorico(completas);
+}
 
 function observarEntregasEmpresa() {
-    const query = db.collection('deliveries')
-        .where('empresaId', '==', currentUser.uid);
+    const consulta = db.collection(COL.entrega)
+        .where('id_empresa', '==', currentUser.uid);
 
-    const unsubscribe = query.onSnapshot(snapshot => {
+    const unsubscribe = consulta.onSnapshot(snapshot => {
         const entregas = [];
 
-        snapshot.forEach(doc => {
-            entregas.push({
-                id: doc.id,
-                ...doc.data()
-            });
-        });
+        snapshot.forEach(doc => entregas.push(documentoParaEntrega(doc)));
 
-        entregas.sort((a, b) => {
-            return obterMilissegundos(b.createdAt) -
-                obterMilissegundos(a.createdAt);
-        });
-
-        renderizarEntregasEmpresa(entregas);
+        processarEntregas(ordenarEntregas(entregas));
 
     }, error => {
         console.error('Erro ao consultar entregas da empresa:', error);
 
-        exibirFeedback(
-            'app-feedback',
-            'Não foi possível atualizar as entregas.'
-        );
+        exibirFeedback('app-feedback', 'Não foi possível atualizar as entregas.');
     });
 
     unsubscribeDeliveries.push(unsubscribe);
+}
+
+function observarEntregasEntregador() {
+    const pendentesMap = new Map();
+    const atribuidasMap = new Map();
+
+    function atualizarPainel() {
+        const unificadas = new Map([...pendentesMap, ...atribuidasMap]);
+
+        processarEntregas(ordenarEntregas(Array.from(unificadas.values())));
+    }
+
+    const unsubscribePending = db.collection(COL.entrega)
+        .where('status', '==', 'pendente')
+        .onSnapshot(snapshot => {
+            snapshot.docChanges().forEach(change => {
+                if (change.type === 'removed') {
+                    pendentesMap.delete(change.doc.id);
+                } else {
+                    pendentesMap.set(change.doc.id, documentoParaEntrega(change.doc));
+                }
+            });
+
+            atualizarPainel();
+
+        }, error => {
+            console.error('Erro nas entregas pendentes:', error);
+
+            exibirFeedback(
+                'app-feedback',
+                'Não foi possível carregar as entregas disponíveis.'
+            );
+        });
+
+    const unsubscribeAssigned = db.collection(COL.entrega)
+        .where('id_entregador', '==', currentUser.uid)
+        .onSnapshot(snapshot => {
+            snapshot.docChanges().forEach(change => {
+                if (change.type === 'removed') {
+                    atribuidasMap.delete(change.doc.id);
+                } else {
+                    atribuidasMap.set(change.doc.id, documentoParaEntrega(change.doc));
+                }
+            });
+
+            atualizarPainel();
+
+        }, error => {
+            console.error('Erro nas entregas atribuídas:', error);
+
+            exibirFeedback('app-feedback', 'Não foi possível carregar suas entregas.');
+        });
+
+    unsubscribeDeliveries.push(unsubscribePending, unsubscribeAssigned);
+}
+
+// =====================================
+// GEOCODIFICAÇÃO
+// =====================================
+
+function normalizarEndereco(texto) {
+    return String(texto || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^\w\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function tokensEndereco(texto) {
+    const ignorar = new Set([
+        'brasil', 'br', 'rua', 'avenida', 'av',
+        'bairro', 'numero', 'n', 'de', 'da',
+        'do', 'das', 'dos', 'e'
+    ]);
+
+    return normalizarEndereco(texto)
+        .split(' ')
+        .filter(token => token.length > 1 && !ignorar.has(token));
+}
+
+function calcularPontuacaoEndereco(endereco, resultado) {
+    const entrada = tokensEndereco(endereco);
+    const encontrado = tokensEndereco(resultado.display_name || '');
+
+    if (!entrada.length || !encontrado.length) return 0;
+
+    let correspondencias = 0;
+
+    entrada.forEach(token => {
+        if (encontrado.some(item =>
+            item === token ||
+            item.startsWith(token) ||
+            token.startsWith(item)
+        )) {
+            correspondencias++;
+        }
+    });
+
+    return correspondencias / entrada.length;
+}
+
+function gerarConsultasEndereco(endereco) {
+    const original = String(endereco || '').trim();
+
+    const consultas = [
+        original,
+        original.replace(/\b(nº|n°|numero|número)\b/gi, ' '),
+        original.replace(/[,\-]/g, ' '),
+        original.replace(/\b\d+\b/g, ' ')
+    ];
+
+    return [...new Set(
+        consultas
+            .map(item => item.replace(/\s+/g, ' ').trim())
+            .filter(Boolean)
+    )];
+}
+
+async function consultarNominatim(endereco) {
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('countrycodes', 'br');
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('limit', '5');
+    url.searchParams.set('q', endereco);
+
+    const response = await fetch(url.toString(), {
+        headers: { Accept: 'application/json' }
+    });
+
+    if (!response.ok) {
+        throw new Error(`Erro na consulta de endereço: HTTP ${response.status}`);
+    }
+
+    return response.json();
+}
+
+function executarConsultaGeocode(endereco) {
+    const tarefa = geocodeQueue.then(async () => {
+        const agora = Date.now();
+
+        const espera = Math.max(
+            0,
+            INTERVALO_GEOCODE - (agora - ultimaConsultaGeocode)
+        );
+
+        if (espera > 0) {
+            await new Promise(resolve => setTimeout(resolve, espera));
+        }
+
+        ultimaConsultaGeocode = Date.now();
+
+        return consultarNominatim(endereco);
+    });
+
+    geocodeQueue = tarefa.catch(() => null);
+
+    return tarefa;
+}
+
+async function geocodificarEndereco(endereco) {
+    const original = String(endereco || '').trim();
+
+    if (!original) return null;
+
+    const chaveCache = normalizarEndereco(original);
+
+    if (geocodeCache.has(chaveCache)) {
+        return geocodeCache.get(chaveCache);
+    }
+
+    const consultas = gerarConsultasEndereco(original);
+
+    let melhorResultado = null;
+    let melhorPontuacao = 0;
+
+    try {
+        for (const consulta of consultas) {
+            const consultaCompleta = /brasil/i.test(consulta)
+                ? consulta
+                : `${consulta}, Brasil`;
+
+            const resultados = await executarConsultaGeocode(consultaCompleta);
+
+            if (!Array.isArray(resultados) || !resultados.length) {
+                continue;
+            }
+
+            for (const resultado of resultados) {
+                const latitude = Number(resultado.lat);
+                const longitude = Number(resultado.lon);
+
+                if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+                    continue;
+                }
+
+                const pontuacao = calcularPontuacaoEndereco(original, resultado);
+
+                if (pontuacao > melhorPontuacao) {
+                    melhorPontuacao = pontuacao;
+                    melhorResultado = resultado;
+                }
+            }
+
+            if (melhorPontuacao >= 0.85) {
+                break;
+            }
+        }
+
+        if (!melhorResultado || melhorPontuacao < 0.45) {
+            console.warn(
+                'Endereço não localizado com confiança suficiente:',
+                original,
+                'Pontuação:',
+                melhorPontuacao
+            );
+
+            return null;
+        }
+
+        const coordenadas = [
+            Number(melhorResultado.lat),
+            Number(melhorResultado.lon)
+        ];
+
+        geocodeCache.set(chaveCache, coordenadas);
+
+        return coordenadas;
+
+    } catch (error) {
+        console.error('Erro ao geocodificar endereço:', original, error);
+
+        return null;
+    }
 }
 
 // =====================================
@@ -1024,63 +1924,6 @@ function limparMiniMapas() {
     miniMapsInstances.clear();
 }
 
-function aguardar(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function geocodificarEndereco(endereco) {
-    const queryOriginal = String(endereco || '').trim();
-
-    if (!queryOriginal) return null;
-
-    if (geocodeCache.has(queryOriginal)) {
-        return geocodeCache.get(queryOriginal);
-    }
-
-    try {
-        const query = /brasil/i.test(queryOriginal)
-            ? queryOriginal
-            : `${queryOriginal}, Brasil`;
-
-        const url =
-            `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query)}`;
-
-        const response = await fetch(url, {
-            headers: {
-                Accept: 'application/json'
-            }
-        });
-
-        if (!response.ok) return null;
-
-        const results = await response.json();
-
-        if (!Array.isArray(results) || results.length === 0) {
-            return null;
-        }
-
-        const latitude = Number(results[0].lat);
-        const longitude = Number(results[0].lon);
-
-        if (
-            !Number.isFinite(latitude) ||
-            !Number.isFinite(longitude)
-        ) {
-            return null;
-        }
-
-        const coordenadas = [latitude, longitude];
-
-        geocodeCache.set(queryOriginal, coordenadas);
-
-        return coordenadas;
-
-    } catch (error) {
-        console.warn('Erro ao geocodificar endereço:', error);
-        return null;
-    }
-}
-
 async function montarMiniMapasRota(entregas) {
     if (typeof L === 'undefined') {
         console.warn('Leaflet não foi carregado.');
@@ -1094,7 +1937,7 @@ async function montarMiniMapasRota(entregas) {
     for (const entrega of entregas) {
         if (token !== trackingRenderToken) return;
 
-        const container = elemento(`mini-map-${entrega.id}`);
+        const container = elemento(`mini-map-${entrega.id_entrega}`);
 
         if (!container || !container.isConnected) continue;
 
@@ -1102,25 +1945,21 @@ async function montarMiniMapasRota(entregas) {
             zoomControl: false,
             attributionControl: true,
             scrollWheelZoom: false
-        }).setView([-23.5505, -46.6333], 12);
+        }).setView([-15.7801, -47.9292], 4);
 
-        L.tileLayer(
-            'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-            {
-                maxZoom: 19,
-                attribution: '&copy; OpenStreetMap contributors'
-            }
-        ).addTo(mapa);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(mapa);
 
-        miniMapsInstances.set(entrega.id, mapa);
+        miniMapsInstances.set(entrega.id_entrega, mapa);
 
-        const origem = await geocodificarEndereco(entrega.retirada);
+        // A tabela não guarda coordenadas: geocodifica os endereços
+        const origem = await geocodificarEndereco(entrega.endereco_coleta);
 
         if (token !== trackingRenderToken) return;
 
-        await aguardar(1100);
-
-        const destino = await geocodificarEndereco(entrega.destino);
+        const destino = await geocodificarEndereco(entrega.endereco_destino);
 
         if (token !== trackingRenderToken) return;
         if (!container.isConnected) continue;
@@ -1137,7 +1976,12 @@ async function montarMiniMapasRota(entregas) {
                 fillOpacity: 1,
                 weight: 2
             })
-                .bindTooltip(`Retirada: ${entrega.retirada || '-'}`)
+                .bindTooltip(`Retirada: ${escaparHTML(entrega.endereco_coleta || '-')}`, {
+                    permanent: true,
+                    direction: 'top',
+                    offset: [0, -8],
+                    opacity: 0.95
+                })
                 .addTo(mapa);
         }
 
@@ -1151,47 +1995,76 @@ async function montarMiniMapasRota(entregas) {
                 fillOpacity: 1,
                 weight: 2
             })
-                .bindTooltip(`Destino: ${entrega.destino || '-'}`)
+                .bindTooltip(`Destino: ${escaparHTML(entrega.endereco_destino || '-')}`, {
+                    permanent: true,
+                    direction: 'top',
+                    offset: [0, -8],
+                    opacity: 0.95
+                })
                 .addTo(mapa);
         }
 
         if (origem && destino) {
-            L.polyline(
-                [origem, destino],
-                {
-                    color: '#16784B',
-                    weight: 4,
-                    opacity: 0.85,
-                    dashArray: '6, 6'
-                }
-            ).addTo(mapa);
+            let linha = [origem, destino];
+            let tracejada = '6, 6';
 
-            mapa.fitBounds(
-                L.latLngBounds([origem, destino]),
-                {
-                    padding: [24, 24]
-                }
-            );
+            try {
+                const rota = await consultarRotaOSRM(origem, destino);
+
+                if (token !== trackingRenderToken) return;
+
+                linha = rota.linha;
+                tracejada = null;
+
+            } catch (e) {
+                console.warn('Usando linha reta no mapa:', e);
+            }
+
+            if (!container.isConnected) continue;
+
+            const rotaLayer = L.polyline(linha, {
+                color: '#16784B',
+                weight: 4,
+                opacity: 0.85,
+                dashArray: tracejada
+            }).addTo(mapa);
+
+            mapa.fitBounds(rotaLayer.getBounds(), { padding: [35, 35] });
 
         } else if (pontos.length === 1) {
             mapa.setView(pontos[0], 14);
 
+            exibirAvisoMapa(container, 'Um dos endereços não foi localizado');
+
         } else {
-            const aviso = document.createElement('span');
-            aviso.className = 'mini-map-badge';
-            aviso.textContent = 'Endereço não localizado';
-            container.appendChild(aviso);
+            exibirAvisoMapa(container, 'Endereços não localizados');
         }
 
         setTimeout(() => {
             if (
-                miniMapsInstances.get(entrega.id) === mapa &&
+                miniMapsInstances.get(entrega.id_entrega) === mapa &&
                 container.isConnected
             ) {
                 mapa.invalidateSize();
             }
         }, 150);
     }
+}
+
+function exibirAvisoMapa(container, mensagem) {
+    const wrapper = container.closest('.mini-map-wrapper');
+    if (!wrapper) return;
+
+    let aviso = wrapper.querySelector('.mini-map-notice');
+
+    if (!aviso) {
+        aviso = document.createElement('p');
+        aviso.className = 'mini-map-notice';
+        aviso.setAttribute('role', 'status');
+        wrapper.appendChild(aviso);
+    }
+
+    aviso.textContent = mensagem;
 }
 
 // =====================================
@@ -1242,63 +2115,94 @@ function garantirEstruturaAcompanhamento() {
         titulo.insertAdjacentElement('afterend', etapas);
     }
 
-    return {
-        lista,
-        titulo,
-        etapas
-    };
+    return { lista, titulo, etapas };
 }
 
 // =====================================
 // ACOMPANHAMENTO DA EMPRESA
 // =====================================
 
-function acompanharEntrega(deliveryId) {
-    if (!deliveryId) return;
+function acompanharEntrega(idEntrega) {
+    if (!idEntrega) return;
 
-    entregaAcompanhamentoId = deliveryId;
+    entregaAcompanhamentoId = idEntrega;
 
     navigateApp('sub-vendor-track');
 
     requestAnimationFrame(() => {
-        renderizarAcompanhamentoEmpresa(
-            entregasEmpresaAtuais,
-            deliveryId
-        );
+        renderizarAcompanhamentoEmpresa(entregasEmpresaAtuais, idEntrega);
     });
 }
 
-function selecionarEntregaAcompanhamento(deliveryId) {
-    if (!deliveryId) return;
+function selecionarEntregaAcompanhamento(idEntrega) {
+    if (!idEntrega) return;
 
-    const entrega = entregasEmpresaAtuais.find(
-        item => item.id === deliveryId
-    );
+    const entrega = entregasEmpresaAtuais.find(item => item.id_entrega === idEntrega);
 
     if (!entrega) return;
 
-    entregaAcompanhamentoId = deliveryId;
+    entregaAcompanhamentoId = idEntrega;
 
-    renderizarAcompanhamentoEmpresa(
-        entregasEmpresaAtuais,
-        deliveryId
-    );
+    renderizarAcompanhamentoEmpresa(entregasEmpresaAtuais, idEntrega);
 }
 
-function renderizarMiniMapaHTML(entrega) {
-    return `
-        <div
-            id="mini-map-${escaparHTML(entrega.id)}"
-            class="mini-map"
-            role="region"
-            aria-label="Mapa de retirada e destino da entrega para ${escaparHTML(entrega.cliente || 'cliente')}">
+// =====================================
+// CARD DO MINI MAPA
+// =====================================
 
-            <span class="mini-map-badge">
-                ${escaparHTML(formatarStatus(entrega.status))}
-            </span>
+function renderizarMiniMapaHTML(entrega) {
+    const id = escaparHTML(entrega.id_entrega);
+    const rotulo = escaparHTML(rotuloEntrega(entrega));
+    const status = escaparHTML(formatarStatus(entrega.status));
+    const retirada = escaparHTML(entrega.endereco_coleta || 'Não informado');
+    const destino = escaparHTML(entrega.endereco_destino || 'Não informado');
+    const entregador = escaparHTML(entrega.entregador_nome || 'Aguardando entregador');
+    const telefone = escaparHTML(entrega.entregador_telefone || '');
+
+    return `
+        <div class="mini-map-wrapper">
+
+            <div class="mini-map-info">
+
+                <div class="mini-map-info-header">
+                    <strong>Entrega ${rotulo}</strong>
+                    <span class="mini-map-status">${status}</span>
+                </div>
+
+                <div class="mini-map-address">
+                    <span class="mini-map-point pickup"></span>
+                    <div>
+                        <small>Local de retirada</small>
+                        <p>${retirada}</p>
+                    </div>
+                </div>
+
+                <div class="mini-map-address">
+                    <span class="mini-map-point destination"></span>
+                    <div>
+                        <small>Destino</small>
+                        <p>${destino}</p>
+                    </div>
+                </div>
+
+                <div class="mini-map-driver">
+                    <strong>Entregador:</strong>
+                    <span>${entregador}</span>
+                    ${telefone ? `<span class="mini-map-driver-phone">${telefone}</span>` : ''}
+                </div>
+
+            </div>
+
+            <div id="mini-map-${id}" class="mini-map" role="region"
+                aria-label="Mapa da entrega ${rotulo}"></div>
+
         </div>
     `;
 }
+
+// =====================================
+// ETAPAS DO ACOMPANHAMENTO
+// =====================================
 
 function renderizarEtapasAcompanhamento(entrega) {
     const estrutura = garantirEstruturaAcompanhamento();
@@ -1308,12 +2212,11 @@ function renderizarEtapasAcompanhamento(entrega) {
     const { titulo, etapas } = estrutura;
 
     if (!entrega) {
+        historicoRenderToken++;
         titulo.textContent = 'Etapas da entrega';
 
         etapas.innerHTML = `
-            <p class="empty-track-msg">
-                Nenhuma entrega em andamento selecionada.
-            </p>
+            <p class="empty-track-msg">Nenhuma entrega em andamento selecionada.</p>
         `;
 
         return;
@@ -1322,72 +2225,91 @@ function renderizarEtapasAcompanhamento(entrega) {
     const status = normalizarStatus(entrega.status);
 
     const passo1 = true;
-
-    const passo2 = Boolean(
-        entrega.entregadorId ||
-        [
-            'aceita',
-            'em_andamento',
-            'em_transito',
-            'coletado',
-            'concluida'
-        ].includes(status)
-    );
-
-    const passo3 = [
-        'em_andamento',
-        'em_transito',
-        'coletado',
-        'concluida'
-    ].includes(status);
-
+    const passo2 = Boolean(entrega.id_entregador) || ['aceita', 'em_andamento', 'concluida'].includes(status);
+    const passo3 = ['em_andamento', 'concluida'].includes(status);
     const passo4 = status === 'concluida';
 
-    titulo.textContent =
-        `Etapas da entrega — ${entrega.cliente || 'Cliente'}`;
+    titulo.textContent = `Etapas da entrega — ${rotuloEntrega(entrega)}`;
 
     etapas.innerHTML = `
         <ol class="track-steps-list">
 
             <li class="${passo1 ? 'done' : ''}">
                 <strong>1. Solicitação publicada</strong>
-                <span>
-                    Retirada: ${escaparHTML(entrega.retirada || '-')}
-                </span>
+                <span>Retirada: ${escaparHTML(entrega.endereco_coleta || '-')}</span>
             </li>
 
             <li class="${passo2 ? 'done' : ''}">
                 <strong>2. Entregador atribuído</strong>
-                <span>
-                    ${escaparHTML(
-                        entrega.entregadorNome ||
-                        'Aguardando aceite de entregador'
-                    )}
-                </span>
+                <span>${escaparHTML(entrega.entregador_nome || 'Aguardando aceite de entregador')}</span>
             </li>
 
             <li class="${passo3 ? 'done' : ''}">
                 <strong>3. Entrega em trânsito</strong>
-                <span>
-                    Destino: ${escaparHTML(entrega.destino || '-')}
-                </span>
+                <span>Destino: ${escaparHTML(entrega.endereco_destino || '-')}</span>
             </li>
 
             <li class="${passo4 ? 'done' : ''}">
                 <strong>4. Entrega concluída</strong>
-                <span>
-                    Status: ${escaparHTML(formatarStatus(entrega.status))}
-                </span>
+                <span>Status: ${escaparHTML(formatarStatus(entrega.status))}</span>
             </li>
 
         </ol>
+
+        <div id="track-status-history" class="track-status-history"></div>
     `;
+
+    carregarHistoricoStatus(entrega.id_entrega);
 }
 
-function renderizarAcompanhamentoEmpresa(
-    entregas,
-    selecionadaId = null
-) {
+// Lê a coleção historico_status da entrega selecionada
+async function carregarHistoricoStatus(idEntrega) {
+    const token = ++historicoRenderToken;
+
+    try {
+        const snapshot = await db.collection(COL.historico)
+            .where('id_entrega', '==', idEntrega)
+            .get();
+
+        if (token !== historicoRenderToken) return;
+
+        const container = elemento('track-status-history');
+        if (!container) return;
+
+        const registros = snapshot.docs
+            .map(doc => ({ id_historico: doc.id, ...doc.data() }))
+            .sort((a, b) =>
+                obterMilissegundos(a.data_evento) - obterMilissegundos(b.data_evento)
+            );
+
+        if (!registros.length) {
+            container.innerHTML = '';
+            return;
+        }
+
+        container.innerHTML = `
+            <h3>Histórico de status</h3>
+            <ul>
+                ${registros.map(item => `
+                    <li>
+                        ${escaparHTML(obterData(item.data_evento))} —
+                        ${item.status_anterior ? `${escaparHTML(formatarStatus(item.status_anterior))} → ` : ''}
+                        <strong>${escaparHTML(formatarStatus(item.status_novo))}</strong>
+                    </li>
+                `).join('')}
+            </ul>
+        `;
+
+    } catch (error) {
+        console.warn('Erro ao carregar histórico de status:', error);
+    }
+}
+
+// =====================================
+// RENDERIZAR ACOMPANHAMENTO
+// =====================================
+
+function renderizarAcompanhamentoEmpresa(entregas, selecionadaId = null) {
     const estrutura = garantirEstruturaAcompanhamento();
 
     if (!estrutura) return;
@@ -1405,10 +2327,7 @@ function renderizarAcompanhamentoEmpresa(
             <article class="glass-panel delivery-item track-card-grid">
                 <div class="del-info">
                     <h3>Nenhuma entrega em andamento</h3>
-
-                    <p>
-                        Todas as entregas ativas da empresa aparecerão aqui.
-                    </p>
+                    <p>Todas as entregas ativas da empresa aparecerão aqui.</p>
                 </div>
             </article>
         `;
@@ -1419,80 +2338,54 @@ function renderizarAcompanhamentoEmpresa(
     }
 
     const ativaId =
-        emAndamento.some(item => item.id === selecionadaId)
+        emAndamento.some(item => item.id_entrega === selecionadaId)
             ? selecionadaId
             : (
-                emAndamento.some(
-                    item => item.id === entregaAcompanhamentoId
-                )
+                emAndamento.some(item => item.id_entrega === entregaAcompanhamentoId)
                     ? entregaAcompanhamentoId
-                    : emAndamento[0].id
+                    : emAndamento[0].id_entrega
             );
 
     entregaAcompanhamentoId = ativaId;
 
     listaEl.innerHTML = emAndamento.map(entrega => {
-        const selecionada = entrega.id === ativaId;
+        const selecionada = entrega.id_entrega === ativaId;
+        const id = escaparHTML(entrega.id_entrega);
 
-        const entregador = entrega.entregadorNome
-            ? `${escaparHTML(entrega.entregadorNome)}${
-                entrega.entregadorTelefone
-                    ? ` — ${escaparHTML(entrega.entregadorTelefone)}`
+        const entregador = entrega.entregador_nome
+            ? `${escaparHTML(entrega.entregador_nome)}${
+                entrega.entregador_telefone
+                    ? ` — ${escaparHTML(entrega.entregador_telefone)}`
                     : ''
             }`
             : 'Aguardando entregador';
 
-        const id = escaparHTML(entrega.id);
-
         return `
-            <article
-                class="glass-panel delivery-item track-card-grid
-                ${selecionada ? 'selected-track' : ''}"
+            <article class="glass-panel delivery-item track-card-grid ${selecionada ? 'selected-track' : ''}"
                 data-delivery-id="${id}">
 
                 <div class="del-info">
 
-                    <h3>
-                        Cliente: ${escaparHTML(entrega.cliente || 'Não informado')}
-                    </h3>
+                    <h3>Entrega ${escaparHTML(rotuloEntrega(entrega))}</h3>
 
-                    <p>
-                        <strong>Status:</strong>
-                        ${escaparHTML(formatarStatus(entrega.status))}
-                    </p>
+                    <p><strong>Status:</strong> ${escaparHTML(formatarStatus(entrega.status))}</p>
 
-                    <p>
-                        <strong>Retirada:</strong>
-                        ${escaparHTML(entrega.retirada || '-')}
-                    </p>
+                    <p><strong>Retirada:</strong> ${escaparHTML(entrega.endereco_coleta || '-')}</p>
 
-                    <p>
-                        <strong>Destino:</strong>
-                        ${escaparHTML(entrega.destino || '-')}
-                    </p>
+                    <p><strong>Destino:</strong> ${escaparHTML(entrega.endereco_destino || '-')}</p>
 
-                    <p>
-                        <strong>Entregador:</strong>
-                        ${entregador}
-                    </p>
+                    ${entrega.descricao ? `<p><strong>Descrição:</strong> ${escaparHTML(entrega.descricao)}</p>` : ''}
+
+                    ${renderizarPrecoEntregaHTML(entrega)}
+
+                    <p><strong>Entregador:</strong> ${entregador}</p>
 
                     <div class="del-actions"
                         style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;">
 
-                        <button
-                            type="button"
-                            class="btn-primary"
+                        <button type="button" class="btn-primary"
                             onclick="selecionarEntregaAcompanhamento('${id}')">
-
                             Selecionar entrega
-                        </button>
-
-                        <button
-                            type="button"
-                            class="btn-glass"
-                            onclick="abrirChat('${id}', 'sub-vendor-track')">
-
-                            Abrir conversa
                         </button>
 
                     </div>
@@ -1504,14 +2397,12 @@ function renderizarAcompanhamentoEmpresa(
         `;
     }).join('');
 
-    const entregaSelecionada = emAndamento.find(
-        item => item.id === ativaId
-    ) || emAndamento[0];
+    const entregaSelecionada =
+        emAndamento.find(item => item.id_entrega === ativaId) || emAndamento[0];
 
     renderizarEtapasAcompanhamento(entregaSelecionada);
 
     if (!elemento('sub-vendor-track')?.hidden) {
-        // Cada entrega recebe seu próprio mini mapa.
         montarMiniMapasRota(emAndamento);
     }
 }
@@ -1531,32 +2422,18 @@ function renderizarEntregasEmpresa(entregas) {
         item => normalizarStatus(item.status) === 'pendente'
     ).length;
 
-    const transitoCount = ativas.filter(item => {
-        const st = normalizarStatus(item.status);
-
-        return [
-            'aceita',
-            'em_andamento',
-            'em_transito',
-            'coletado'
-        ].includes(st);
-    }).length;
+    const transitoCount = ativas.filter(item =>
+        ['aceita', 'em_andamento'].includes(normalizarStatus(item.status))
+    ).length;
 
     const hoje = new Date().toLocaleDateString('pt-BR');
 
     const concluidasHojeCount = entregasEmpresaAtuais.filter(item => {
-        if (normalizarStatus(item.status) !== 'concluida') {
-            return false;
-        }
+        if (normalizarStatus(item.status) !== 'concluida') return false;
 
-        if (
-            !item.concluidaEm ||
-            typeof item.concluidaEm.toDate !== 'function'
-        ) {
-            return false;
-        }
+        const conclusao = paraData(item.data_conclusao);
 
-        return item.concluidaEm.toDate().toLocaleDateString('pt-BR') === hoje;
+        return conclusao ? conclusao.toLocaleDateString('pt-BR') === hoje : false;
     }).length;
 
     if (elemento('stat-pending')) {
@@ -1579,79 +2456,61 @@ function renderizarEntregasEmpresa(entregas) {
                 <article class="glass-panel delivery-item">
                     <div class="del-info">
                         <h3>Nenhuma entrega cadastrada</h3>
-                        <p>
-                            Suas solicitações aparecerão aqui quando forem cadastradas.
-                        </p>
+                        <p>Suas solicitações aparecerão aqui quando forem cadastradas.</p>
                     </div>
                 </article>
             `;
 
         } else {
             listaEl.innerHTML = ativas.map(entrega => {
-                const entregadorTxt = entrega.entregadorNome
-                    ? `${escaparHTML(entrega.entregadorNome)}${
-                        entrega.entregadorTelefone
-                            ? ` — ${escaparHTML(entrega.entregadorTelefone)}`
+                const id = escaparHTML(entrega.id_entrega);
+
+                const entregadorTxt = entrega.entregador_nome
+                    ? `${escaparHTML(entrega.entregador_nome)}${
+                        entrega.entregador_telefone
+                            ? ` — ${escaparHTML(entrega.entregador_telefone)}`
                             : ''
                     }`
                     : 'Aguardando entregador';
-
-                const id = escaparHTML(entrega.id);
 
                 return `
                     <article class="glass-panel delivery-item">
 
                         <div class="del-info">
 
-                            <h3>
-                                Cliente: ${escaparHTML(entrega.cliente || 'Não informado')}
-                            </h3>
+                            <h3>Entrega ${escaparHTML(rotuloEntrega(entrega))}</h3>
 
-                            <p>
-                                <strong>Status:</strong>
-                                ${escaparHTML(formatarStatus(entrega.status))}
-                            </p>
+                            ${renderizarPrecoDestaqueHTML(entrega)}
 
-                            <p>
-                                <strong>Retirada:</strong>
-                                ${escaparHTML(entrega.retirada || '-')}
-                            </p>
+                            <p><strong>Status:</strong> ${escaparHTML(formatarStatus(entrega.status))}</p>
 
-                            <p>
-                                <strong>Destino:</strong>
-                                ${escaparHTML(entrega.destino || '-')}
-                            </p>
+                            <p><strong>Retirada:</strong> ${escaparHTML(entrega.endereco_coleta || '-')}</p>
 
-                            <p>
-                                <strong>Telefone:</strong>
-                                ${escaparHTML(entrega.telefone || '-')}
-                            </p>
+                            <p><strong>Destino:</strong> ${escaparHTML(entrega.endereco_destino || '-')}</p>
 
-                            <p>
-                                <strong>Entregador:</strong>
-                                ${entregadorTxt}
-                            </p>
+                            ${entrega.descricao ? `<p><strong>Descrição:</strong> ${escaparHTML(entrega.descricao)}</p>` : ''}
+
+                            ${renderizarPrecoEntregaHTML(entrega)}
+
+                            <p><strong>Solicitada em:</strong> ${escaparHTML(obterData(entrega.data_solicitacao))}</p>
+
+                            <p><strong>Entregador:</strong> ${entregadorTxt}</p>
 
                         </div>
 
-                        <div class="del-actions"
-                            style="display:flex;gap:10px;flex-wrap:wrap;">
+                        <div class="del-actions" style="display:flex;gap:10px;flex-wrap:wrap;">
 
-                            <button
-                                type="button"
-                                class="btn-primary"
+                            <button type="button" class="btn-primary"
                                 onclick="acompanharEntrega('${id}')">
-
                                 Acompanhar
                             </button>
 
-                            <button
-                                type="button"
-                                class="btn-glass"
-                                onclick="abrirChat('${id}', 'sub-vendor-dash')">
-
-                                Abrir conversa
-                            </button>
+                            ${entrega.id_entregador ? `
+                                <button type="button" class="btn-glass"
+                                    onclick="abrirChatEntrega('${id}')">
+                                    Chat
+                                </button>
+                            ` : ''}
 
                         </div>
 
@@ -1676,88 +2535,6 @@ function renderizarEntregasEmpresa(entregas) {
 // ENTREGAS DO ENTREGADOR
 // =====================================
 
-function observarEntregasEntregador() {
-    const pendentesMap = new Map();
-    const atribuidasMap = new Map();
-
-    function atualizarPainel() {
-        const unificadas = new Map([
-            ...pendentesMap,
-            ...atribuidasMap
-        ]);
-
-        const lista = Array.from(unificadas.values());
-
-        lista.sort((a, b) => {
-            return obterMilissegundos(b.createdAt) -
-                obterMilissegundos(a.createdAt);
-        });
-
-        renderizarEntregasMotorista(lista);
-    }
-
-    const pendentes = db.collection('deliveries')
-        .where('status', '==', 'pendente');
-
-    const unsubscribePending = pendentes.onSnapshot(snapshot => {
-        snapshot.docChanges().forEach(change => {
-            const id = change.doc.id;
-
-            if (change.type === 'removed') {
-                pendentesMap.delete(id);
-            } else {
-                pendentesMap.set(id, {
-                    id,
-                    ...change.doc.data()
-                });
-            }
-        });
-
-        atualizarPainel();
-
-    }, error => {
-        console.error('Erro nas entregas pendentes:', error);
-
-        exibirFeedback(
-            'app-feedback',
-            'Não foi possível carregar as entregas disponíveis.'
-        );
-    });
-
-    const atribuidas = db.collection('deliveries')
-        .where('entregadorId', '==', currentUser.uid);
-
-    const unsubscribeAssigned = atribuidas.onSnapshot(snapshot => {
-        snapshot.docChanges().forEach(change => {
-            const id = change.doc.id;
-
-            if (change.type === 'removed') {
-                atribuidasMap.delete(id);
-            } else {
-                atribuidasMap.set(id, {
-                    id,
-                    ...change.doc.data()
-                });
-            }
-        });
-
-        atualizarPainel();
-
-    }, error => {
-        console.error('Erro nas entregas atribuídas:', error);
-
-        exibirFeedback(
-            'app-feedback',
-            'Não foi possível carregar suas entregas.'
-        );
-    });
-
-    unsubscribeDeliveries.push(
-        unsubscribePending,
-        unsubscribeAssigned
-    );
-}
-
 function renderizarEntregasMotorista(entregas) {
     const listaEl = elemento('driver-delivery-list');
 
@@ -1772,9 +2549,7 @@ function renderizarEntregasMotorista(entregas) {
             <article class="glass-panel delivery-item">
                 <div class="del-info">
                     <h3>Nenhuma entrega disponível</h3>
-                    <p>
-                        Novas solicitações aparecerão aqui quando estiverem disponíveis.
-                    </p>
+                    <p>Novas solicitações aparecerão aqui quando estiverem disponíveis.</p>
                 </div>
             </article>
         `;
@@ -1784,27 +2559,24 @@ function renderizarEntregasMotorista(entregas) {
 
     listaEl.innerHTML = visiveis.map(entrega => {
         const st = normalizarStatus(entrega.status);
-        const idEscapado = escaparHTML(entrega.id);
+        const id = escaparHTML(entrega.id_entrega);
+        const minha = entrega.id_entregador === currentUser?.uid;
 
         let botoesAcao = '';
 
-        if (st === 'pendente' && !entrega.entregadorId) {
+        if (st === 'pendente' && !entrega.id_entregador) {
             botoesAcao += `
-                <button
-                    type="button"
-                    class="btn-primary"
-                    onclick="aceitarEntrega('${idEscapado}')">
+                <button type="button" class="btn-primary"
+                    onclick="aceitarEntrega('${id}')">
                     Aceitar entrega
                 </button>
             `;
 
-        } else if (entrega.entregadorId === currentUser?.uid) {
+        } else if (minha) {
             if (st === 'aceita') {
                 botoesAcao += `
-                    <button
-                        type="button"
-                        class="btn-primary"
-                        onclick="atualizarStatusEntrega('${idEscapado}', 'em_andamento')">
+                    <button type="button" class="btn-primary"
+                        onclick="atualizarStatusEntrega('${id}', 'em_andamento')">
                         Iniciar entrega
                     </button>
                 `;
@@ -1812,25 +2584,16 @@ function renderizarEntregasMotorista(entregas) {
 
             if (st === 'aceita' || st === 'em_andamento') {
                 botoesAcao += `
-                    <button
-                        type="button"
-                        class="btn-glass"
-                        onclick="concluirEntrega('${idEscapado}')">
+                    <button type="button" class="btn-glass"
+                        onclick="abrirChatEntrega('${id}')">
+                        Chat
+                    </button>
+                    <button type="button" class="btn-glass"
+                        onclick="concluirEntrega('${id}')">
                         Concluir entrega
                     </button>
                 `;
             }
-        }
-
-        if (entrega.entregadorId === currentUser?.uid) {
-            botoesAcao += `
-                <button
-                    type="button"
-                    class="btn-glass"
-                    onclick="abrirChat('${idEscapado}', 'sub-driver-dash')">
-                    Abrir conversa
-                </button>
-            `;
         }
 
         return `
@@ -1838,45 +2601,31 @@ function renderizarEntregasMotorista(entregas) {
 
                 <div class="del-info">
 
-                    <h3>
-                        Cliente: ${escaparHTML(entrega.cliente || 'Não informado')}
-                    </h3>
+                    <h3>Entrega ${escaparHTML(rotuloEntrega(entrega))}</h3>
 
-                    <p>
-                        <strong>Empresa:</strong>
-                        ${escaparHTML(entrega.empresaNome || '-')}
-                    </p>
+                    ${renderizarPrecoDestaqueHTML(entrega)}
 
-                    <p>
-                        <strong>Status:</strong>
-                        ${escaparHTML(formatarStatus(entrega.status))}
-                    </p>
+                    <p><strong>Empresa:</strong> ${escaparHTML(entrega.empresa_nome || '-')}</p>
 
-                    <p>
-                        <strong>Retirada:</strong>
-                        ${escaparHTML(entrega.retirada || '-')}
-                    </p>
+                    <p><strong>Status:</strong> ${escaparHTML(formatarStatus(entrega.status))}</p>
 
-                    <p>
-                        <strong>Destino:</strong>
-                        ${escaparHTML(entrega.destino || '-')}
-                    </p>
+                    <p><strong>Retirada:</strong> ${escaparHTML(entrega.endereco_coleta || '-')}</p>
 
-                    <p>
-                        <strong>Telefone:</strong>
-                        ${escaparHTML(entrega.telefone || '-')}
-                    </p>
+                    <p><strong>Destino:</strong> ${escaparHTML(entrega.endereco_destino || '-')}</p>
+
+                    ${renderizarPrecoEntregaHTML(entrega)}
+
+                    <p><strong>Veículo:</strong> ${escaparHTML(entrega.tipo_veiculo || '-')}</p>
 
                     ${
-                        entrega.instrucoes
-                            ? `<p><strong>Instruções:</strong> ${escaparHTML(entrega.instrucoes)}</p>`
+                        entrega.descricao
+                            ? `<p><strong>Descrição:</strong> ${escaparHTML(entrega.descricao)}</p>`
                             : ''
                     }
 
                 </div>
 
-                <div class="del-actions"
-                    style="display:flex;gap:10px;flex-wrap:wrap;">
+                <div class="del-actions" style="display:flex;gap:10px;flex-wrap:wrap;">
                     ${botoesAcao}
                 </div>
 
@@ -1886,121 +2635,15 @@ function renderizarEntregasMotorista(entregas) {
 }
 
 // =====================================
-// ACEITAR ENTREGA
+// MUDANÇA DE STATUS
+// Atualiza entrega e grava a linha em historico_status
+// na mesma transação.
 // =====================================
 
-async function aceitarEntrega(deliveryId) {
-    if (
-        deliveryActionPending ||
-        !deliveryId ||
-        !usuarioAutenticado()
-    ) {
-        return;
-    }
+async function alterarStatus(idEntrega, novoStatus, mensagemSucesso) {
+    if (deliveryActionPending || !idEntrega || !usuarioAutenticado()) return;
 
-    if (currentRole !== 'driver') {
-        exibirFeedback(
-            'app-feedback',
-            'Somente entregadores podem aceitar entregas.'
-        );
-        return;
-    }
-
-    deliveryActionPending = true;
-    limparFeedback('app-feedback');
-
-    try {
-        const perfilSnap = await db.collection('users')
-            .doc(currentUser.uid)
-            .get();
-
-        if (!perfilSnap.exists) {
-            throw new Error('Perfil do entregador não encontrado.');
-        }
-
-        const perfil = perfilSnap.data();
-
-        if (perfil.role !== 'driver') {
-            throw new Error('Este perfil não está autorizado a aceitar entregas.');
-        }
-
-        const nomeEntregador =
-            perfil.name ||
-            perfil.nome ||
-            currentUser.displayName ||
-            'Entregador';
-
-        const telefoneEntregador =
-            perfil.telefone ||
-            perfil.phone ||
-            perfil.celular ||
-            '';
-
-        const deliveryRef = db.collection('deliveries').doc(deliveryId);
-
-        await db.runTransaction(async transaction => {
-            const docSnap = await transaction.get(deliveryRef);
-
-            if (!docSnap.exists) {
-                throw new Error('Entrega não encontrada.');
-            }
-
-            const dados = docSnap.data();
-
-            if (normalizarStatus(dados.status) !== 'pendente') {
-                throw new Error('Esta entrega já foi aceita ou não está disponível.');
-            }
-
-            if (dados.entregadorId) {
-                throw new Error('Esta entrega já possui um entregador.');
-            }
-
-            transaction.update(deliveryRef, {
-                entregadorId: currentUser.uid,
-                entregadorNome: nomeEntregador,
-                entregadorTelefone: telefoneEntregador,
-                status: 'aceita',
-                aceitaEm: firebase.firestore.FieldValue.serverTimestamp(),
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-            });
-        });
-
-        exibirFeedback(
-            'app-feedback',
-            'Entrega aceita com sucesso! Seus dados foram enviados à empresa.',
-            'success'
-        );
-
-    } catch (error) {
-        console.error('Erro ao aceitar entrega:', error);
-
-        exibirFeedback(
-            'app-feedback',
-            error.message || 'Não foi possível aceitar a entrega.'
-        );
-
-    } finally {
-        deliveryActionPending = false;
-    }
-}
-
-// =====================================
-// ATUALIZAR STATUS
-// =====================================
-
-async function atualizarStatusEntrega(deliveryId, novoStatus) {
-    if (
-        deliveryActionPending ||
-        !deliveryId ||
-        !usuarioAutenticado()
-    ) {
-        return;
-    }
-
-    if (
-        currentRole !== 'driver' ||
-        novoStatus !== 'em_andamento'
-    ) {
+    if (currentRole !== 'driver' || !STATUS_ENTREGA.includes(novoStatus)) {
         exibirFeedback('app-feedback', 'Ação não permitida.');
         return;
     }
@@ -2009,44 +2652,72 @@ async function atualizarStatusEntrega(deliveryId, novoStatus) {
     limparFeedback('app-feedback');
 
     try {
-        const deliveryRef = db.collection('deliveries').doc(deliveryId);
+        const entregaRef = db.collection(COL.entrega).doc(idEntrega);
+        const historicoRef = db.collection(COL.historico).doc();
 
         await db.runTransaction(async transaction => {
-            const docSnap = await transaction.get(deliveryRef);
+            const snap = await transaction.get(entregaRef);
 
-            if (!docSnap.exists) {
+            if (!snap.exists) {
                 throw new Error('Entrega não encontrada.');
             }
 
-            const dados = docSnap.data();
+            const dados = snap.data();
+            const statusAtual = normalizarStatus(dados.status);
 
-            if (dados.entregadorId !== currentUser.uid) {
-                throw new Error('Você não é o responsável por esta entrega.');
+            const alteracoes = { status: novoStatus };
+
+            if (novoStatus === 'aceita') {
+                if (statusAtual !== 'pendente' || dados.id_entregador) {
+                    throw new Error('Esta entrega já foi aceita ou não está disponível.');
+                }
+
+                alteracoes.id_entregador = currentUser.uid;
+                alteracoes.data_aceite = timestampServidor();
+
+            } else if (novoStatus === 'em_andamento') {
+                if (dados.id_entregador !== currentUser.uid) {
+                    throw new Error('Você não é o responsável por esta entrega.');
+                }
+
+                if (statusAtual !== 'aceita') {
+                    throw new Error('Somente entregas aceitas podem ser iniciadas.');
+                }
+
+            } else if (novoStatus === 'concluida') {
+                if (dados.id_entregador !== currentUser.uid) {
+                    throw new Error('Você não é o responsável por esta entrega.');
+                }
+
+                if (statusAtual !== 'em_andamento' && statusAtual !== 'aceita') {
+                    throw new Error('Esta entrega não pode ser concluída neste momento.');
+                }
+
+                alteracoes.data_conclusao = timestampServidor();
+
+            } else {
+                throw new Error('Ação não permitida.');
             }
 
-            if (normalizarStatus(dados.status) !== 'aceita') {
-                throw new Error('Somente entregas aceitas podem ser iniciadas.');
-            }
+            transaction.update(entregaRef, alteracoes);
 
-            transaction.update(deliveryRef, {
-                status: 'em_andamento',
-                iniciadaEm: firebase.firestore.FieldValue.serverTimestamp(),
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            transaction.set(historicoRef, {
+                id_historico: historicoRef.id,
+                id_entrega: idEntrega,
+                status_anterior: dados.status,
+                status_novo: novoStatus,
+                data_evento: timestampServidor()
             });
         });
 
-        exibirFeedback(
-            'app-feedback',
-            'Entrega iniciada com sucesso!',
-            'success'
-        );
+        exibirFeedback('app-feedback', mensagemSucesso, 'success');
 
     } catch (error) {
-        console.error('Erro ao atualizar status:', error);
+        console.error('Erro ao alterar status:', error);
 
         exibirFeedback(
             'app-feedback',
-            error.message || 'Não foi possível atualizar o status.'
+            error.message || 'Não foi possível atualizar a entrega.'
         );
 
     } finally {
@@ -2054,491 +2725,374 @@ async function atualizarStatusEntrega(deliveryId, novoStatus) {
     }
 }
 
-// =====================================
-// CONCLUIR ENTREGA
-// =====================================
+function aceitarEntrega(idEntrega) {
+    return alterarStatus(
+        idEntrega,
+        'aceita',
+        'Entrega aceita com sucesso! Seus dados foram enviados à empresa.'
+    );
+}
 
-async function concluirEntrega(deliveryId) {
-    if (
-        deliveryActionPending ||
-        !deliveryId ||
-        !usuarioAutenticado()
-    ) {
-        return;
+function atualizarStatusEntrega(idEntrega, novoStatus) {
+    if (novoStatus !== 'em_andamento') {
+        exibirFeedback('app-feedback', 'Ação não permitida.');
+        return Promise.resolve();
     }
 
-    if (currentRole !== 'driver') {
-        exibirFeedback(
-            'app-feedback',
-            'Somente entregadores podem concluir entregas.'
-        );
+    return alterarStatus(idEntrega, 'em_andamento', 'Entrega iniciada com sucesso!');
+}
 
-        return;
-    }
-
+function concluirEntrega(idEntrega) {
     const confirmar = window.confirm(
         'Deseja realmente registrar esta entrega como concluída?'
     );
 
-    if (!confirmar) return;
+    if (!confirmar) return Promise.resolve();
 
-    deliveryActionPending = true;
-    limparFeedback('app-feedback');
-
-    try {
-        const deliveryRef = db.collection('deliveries').doc(deliveryId);
-
-        await db.runTransaction(async transaction => {
-            const docSnap = await transaction.get(deliveryRef);
-
-            if (!docSnap.exists) {
-                throw new Error('Entrega não encontrada.');
-            }
-
-            const dados = docSnap.data();
-
-            if (dados.entregadorId !== currentUser.uid) {
-                throw new Error('Você não é o responsável por esta entrega.');
-            }
-
-            const st = normalizarStatus(dados.status);
-
-            if (st !== 'em_andamento' && st !== 'aceita') {
-                throw new Error('Esta entrega não pode ser concluída neste momento.');
-            }
-
-            transaction.update(deliveryRef, {
-                status: 'concluida',
-                concluidaEm: firebase.firestore.FieldValue.serverTimestamp(),
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-            });
-        });
-
-        exibirFeedback(
-            'app-feedback',
-            'Entrega concluída com sucesso!',
-            'success'
-        );
-
-    } catch (error) {
-        console.error('Erro ao concluir entrega:', error);
-
-        exibirFeedback(
-            'app-feedback',
-            error.message || 'Não foi possível concluir a entrega.'
-        );
-
-    } finally {
-        deliveryActionPending = false;
-    }
+    return alterarStatus(idEntrega, 'concluida', 'Entrega concluída com sucesso!');
 }
 
 // =====================================
-// HISTÓRICO
+// HISTÓRICO (entregas com status 'concluida')
 // =====================================
 
-function observarHistorico() {
-    pararListener(historyUnsubscribe);
-    historyUnsubscribe = null;
+function renderizarHistorico(entregas) {
+    const listaEl = elemento('history-delivery-list');
 
-    if (!usuarioAutenticado()) return;
+    if (!listaEl) return;
 
-    const campoFiltro = currentRole === 'vendor'
-        ? 'empresaId'
-        : 'entregadorId';
+    const concluidas = (entregas || [])
+        .filter(item => normalizarStatus(item.status) === 'concluida')
+        .sort((a, b) =>
+            obterMilissegundos(b.data_conclusao || b.data_solicitacao) -
+            obterMilissegundos(a.data_conclusao || a.data_solicitacao)
+        );
 
-    historyUnsubscribe = db.collection('deliveries')
-        .where(campoFiltro, '==', currentUser.uid)
-        .onSnapshot(snapshot => {
-            const concluidas = [];
-
-            snapshot.forEach(doc => {
-                const data = doc.data();
-
-                if (normalizarStatus(data.status) === 'concluida') {
-                    concluidas.push({
-                        id: doc.id,
-                        ...data
-                    });
-                }
-            });
-
-            concluidas.sort((a, b) => {
-                return obterMilissegundos(
-                    b.concluidaEm || b.updatedAt || b.createdAt
-                ) - obterMilissegundos(
-                    a.concluidaEm || a.updatedAt || a.createdAt
-                );
-            });
-
-            const listaEl = elemento('history-delivery-list');
-
-            if (!listaEl) return;
-
-            if (!concluidas.length) {
-                listaEl.innerHTML = `
-                    <article class="glass-panel delivery-item">
-                        <div class="del-info">
-                            <h3>Nenhuma entrega no histórico</h3>
-                            <p>
-                                As entregas concluídas aparecerão aqui.
-                            </p>
-                        </div>
-                    </article>
-                `;
-
-                return;
-            }
-
-            listaEl.innerHTML = concluidas.map(entrega => `
-                <article class="glass-panel delivery-item">
-
-                    <div class="del-info">
-
-                        <h3>
-                            Cliente: ${escaparHTML(entrega.cliente || 'Não informado')}
-                        </h3>
-
-                        <p>
-                            <strong>Destino:</strong>
-                            ${escaparHTML(entrega.destino || '-')}
-                        </p>
-
-                        <p>
-                            <strong>Entregador:</strong>
-                            ${escaparHTML(entrega.entregadorNome || '-')}
-                        </p>
-
-                        <p>
-                            <strong>Concluída em:</strong>
-                            ${escaparHTML(
-                                obterData(entrega.concluidaEm || entrega.updatedAt)
-                            )}
-                        </p>
-
-                    </div>
-
-                </article>
-            `).join('');
-
-        }, error => {
-            console.error('Erro ao carregar histórico:', error);
-
-            exibirFeedback(
-                'app-feedback',
-                'Não foi possível carregar o histórico.'
-            );
-        });
-}
-
-// =====================================
-// CHAT
-// =====================================
-
-function abrirListaConversas() {
-    navigateApp('sub-chat-list');
-
-    const listEl = elemento('chat-list');
-
-    if (!listEl) return;
-
-    if (currentRole === 'vendor') {
-        const comConversa = (
-            entregasEmpresaAtuais || []
-        ).filter(e => Boolean(e.entregadorId));
-
-        if (!comConversa.length) {
-            listEl.innerHTML = `
-                <p>Nenhuma conversa disponível no momento.</p>
-            `;
-
-            return;
-        }
-
-        listEl.innerHTML = comConversa.map(entrega => `
-            <article class="glass-panel chat-list-item">
-
-                <div class="chat-list-info">
-
-                    <h3>
-                        Cliente: ${escaparHTML(entrega.cliente || 'Entrega')}
-                    </h3>
-
-                    <p>
-                        Entregador: ${escaparHTML(entrega.entregadorNome || '-')}
-                    </p>
-
+    if (!concluidas.length) {
+        listaEl.innerHTML = `
+            <article class="glass-panel delivery-item">
+                <div class="del-info">
+                    <h3>Nenhuma entrega no histórico</h3>
+                    <p>As entregas concluídas aparecerão aqui.</p>
                 </div>
-
-                <button
-                    type="button"
-                    class="btn-primary"
-                    onclick="abrirChat('${escaparHTML(entrega.id)}', 'sub-chat-list')">
-
-                    Abrir conversa
-                </button>
-
             </article>
-        `).join('');
-
-    } else {
-        listEl.innerHTML = `
-            <p>Suas conversas aparecerão aqui.</p>
         `;
-    }
-}
-
-async function abrirChat(deliveryId, returnView = null) {
-    if (!deliveryId || !usuarioAutenticado()) return;
-
-    pararListener(chatUnsubscribe);
-    chatUnsubscribe = null;
-
-    currentChatDeliveryId = deliveryId;
-
-    chatReturnView = returnView ||
-        (currentRole === 'vendor'
-            ? 'sub-vendor-dash'
-            : 'sub-driver-dash');
-
-    currentChatDelivery = null;
-
-    navigateApp('sub-chat');
-
-    const messagesEl = elemento('chat-messages');
-    const titleEl = elemento('chat-title');
-    const subtitleEl = elemento('chat-subtitle');
-
-    if (messagesEl) {
-        messagesEl.innerHTML = `
-            <p class="chat-empty">Carregando mensagens...</p>
-        `;
-    }
-
-    try {
-        const docSnap = await db.collection('deliveries')
-            .doc(deliveryId)
-            .get();
-
-        if (!docSnap.exists) {
-            throw new Error('Entrega não encontrada.');
-        }
-
-        currentChatDelivery = {
-            id: docSnap.id,
-            ...docSnap.data()
-        };
-
-        if (titleEl) {
-            titleEl.textContent =
-                `Conversa — ${currentChatDelivery.cliente || 'Entrega'}`;
-        }
-
-        if (subtitleEl) {
-            subtitleEl.textContent =
-                `Empresa: ${currentChatDelivery.empresaNome || '-'} | Entregador: ${currentChatDelivery.entregadorNome || 'Aguardando'}`;
-        }
-
-        const pertenceAoUsuario =
-            currentRole === 'vendor'
-                ? currentChatDelivery.empresaId === currentUser.uid
-                : currentChatDelivery.entregadorId === currentUser.uid;
-
-        if (!pertenceAoUsuario) {
-            throw new Error('Você não tem acesso a esta conversa.');
-        }
-
-    } catch (error) {
-        console.error('Erro ao carregar dados da entrega no chat:', error);
-
-        if (messagesEl) {
-            messagesEl.innerHTML = `
-                <p class="chat-empty">
-                    Não foi possível abrir esta conversa.
-                </p>
-            `;
-        }
-
-        exibirFeedback(
-            'app-feedback',
-            error.message || 'Não foi possível abrir a conversa.'
-        );
 
         return;
     }
 
-    const chatIdAtual = deliveryId;
+    listaEl.innerHTML = concluidas.map(entrega => `
+        <article class="glass-panel delivery-item">
 
-    chatUnsubscribe = db.collection('deliveries')
-        .doc(deliveryId)
-        .collection('messages')
-        .orderBy('createdAt', 'asc')
-        .onSnapshot(snapshot => {
-            if (
-                currentChatDeliveryId !== chatIdAtual ||
-                !messagesEl
-            ) {
-                return;
-            }
+            <div class="del-info">
 
-            if (snapshot.empty) {
-                messagesEl.innerHTML = `
-                    <p class="chat-empty">
-                        Nenhuma mensagem ainda. Envie a primeira mensagem.
-                    </p>
-                `;
+                <h3>Entrega ${escaparHTML(rotuloEntrega(entrega))}</h3>
 
-                return;
-            }
+                <p><strong>Destino:</strong> ${escaparHTML(entrega.endereco_destino || '-')}</p>
 
-            messagesEl.innerHTML = snapshot.docs.map(doc => {
-                const msg = doc.data();
+                ${renderizarPrecoEntregaHTML(entrega)}
 
-                const isMine =
-                    msg.senderId === currentUser?.uid;
+                <p><strong>Entregador:</strong> ${escaparHTML(entrega.entregador_nome || '-')}</p>
 
-                const hora =
-                    msg.createdAt &&
-                    typeof msg.createdAt.toDate === 'function'
-                        ? msg.createdAt.toDate().toLocaleTimeString(
-                            'pt-BR',
-                            {
-                                hour: '2-digit',
-                                minute: '2-digit'
-                            }
-                        )
-                        : '';
+                <p><strong>Solicitada em:</strong> ${escaparHTML(obterData(entrega.data_solicitacao))}</p>
+
+                <p><strong>Aceita em:</strong> ${escaparHTML(obterData(entrega.data_aceite))}</p>
+
+                <p><strong>Concluída em:</strong> ${escaparHTML(obterData(entrega.data_conclusao))}</p>
+
+            </div>
+
+        </article>
+    `).join('');
+}
+
+// =====================================
+// CHAT ENTRE EMPRESA E ENTREGADOR
+// Coleção: chat_mensagens
+// Integrado ao HTML existente (#sub-chat, #chat-messages, #chat-input, #chat-form)
+// =====================================
+
+function entregadoresAtualizarLista(lista) {
+    entregasMotoristaAtuais = lista || [];
+}
+
+function pararChat() {
+    pararListener(unsubscribeChat);
+    unsubscribeChat = null;
+    chatRenderToken++;
+}
+
+function obterEntregasComChat() {
+    const base = currentRole === 'vendor'
+        ? entregasEmpresaAtuais
+        : entregasMotoristaAtuais;
+
+    return (base || []).filter(item => {
+        if (!item.id_entregador) return false;
+        if (currentRole === 'driver' && item.id_entregador !== currentUser?.uid) {
+            return false;
+        }
+        return isEntregaEmAndamento(item.status);
+    });
+}
+
+function garantirEstruturaChat() {
+    const section = elemento('sub-chat');
+    if (!section) return null;
+
+    const container = section.querySelector('.chat-container');
+    const header = section.querySelector('.chat-header');
+
+    if (container && header && !elemento('chat-delivery-selector-bar')) {
+        const bar = document.createElement('div');
+        bar.id = 'chat-delivery-selector-bar';
+        bar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;';
+        header.insertAdjacentElement('afterend', bar);
+    }
+
+    return section;
+}
+
+function abrirChatEntrega(idEntrega) {
+    if (!idEntrega) return;
+    chatEntregaAtivaId = idEntrega;
+    navigateApp('sub-chat');
+}
+
+function selecionarConversaChat(idEntrega) {
+    if (!idEntrega) return;
+    chatEntregaAtivaId = idEntrega;
+    renderizarListaChats();
+}
+
+function renderizarListaChats() {
+    garantirEstruturaChat();
+
+    const barEl = elemento('chat-delivery-selector-bar');
+    const titleEl = elemento('chat-heading') || elemento('chat-active-title');
+    const subEl = elemento('chat-subtitle') || elemento('chat-active-subtitle');
+    const boxEl = elemento('chat-messages') || elemento('chat-messages-box');
+    const inputEl = elemento('chat-input') || elemento('chat-message-input');
+    const sendBtn = elemento('chat-form')?.querySelector('button[type="submit"]') || elemento('chat-send-btn');
+
+    if (!boxEl) return;
+
+    const disponiveis = obterEntregasComChat();
+
+    if (!disponiveis.length) {
+        pararChat();
+        chatEntregaAtivaId = null;
+
+        if (barEl) barEl.innerHTML = '';
+
+        if (titleEl) titleEl.textContent = 'Nenhuma conversa ativa';
+        if (subEl) {
+            subEl.textContent = currentRole === 'vendor'
+                ? 'Assim que um entregador aceitar uma solicitação, o chat será liberado aqui.'
+                : 'Aceite uma entrega para conversar com a empresa.';
+        }
+
+        boxEl.innerHTML = `
+            <p class="empty-track-msg" style="text-align:center;opacity:0.75;margin:auto;">
+                Nenhuma entrega aceita ou em trânsito disponível para chat no momento.
+            </p>
+        `;
+
+        if (inputEl) {
+            inputEl.value = '';
+            inputEl.disabled = true;
+            inputEl.placeholder = 'Aguardando entrega ativa para conversar...';
+        }
+        if (sendBtn) sendBtn.disabled = true;
+        return;
+    }
+
+    if (!disponiveis.some(item => item.id_entrega === chatEntregaAtivaId)) {
+        chatEntregaAtivaId = disponiveis[0].id_entrega;
+    }
+
+    if (barEl) {
+        if (disponiveis.length > 1) {
+            barEl.hidden = false;
+            barEl.innerHTML = disponiveis.map(entrega => {
+                const id = escaparHTML(entrega.id_entrega);
+                const ativa = entrega.id_entrega === chatEntregaAtivaId;
+                const contato = currentRole === 'vendor'
+                    ? (entrega.entregador_nome || 'Entregador')
+                    : (entrega.empresa_nome || 'Empresa');
 
                 return `
-                    <div class="chat-message ${isMine ? 'mine' : 'theirs'}">
-
-                        <span class="chat-message-author">
-                            ${escaparHTML(msg.senderName || 'Usuário')}
-                        </span>
-
-                        <p>
-                            ${escaparHTML(msg.text || '')}
-                        </p>
-
-                        <time>
-                            ${escaparHTML(hora)}
-                        </time>
-
-                    </div>
+                    <button type="button"
+                        class="${ativa ? 'btn-primary' : 'btn-glass'}"
+                        aria-pressed="${String(ativa)}"
+                        onclick="selecionarConversaChat('${id}')"
+                        style="padding:6px 12px;font-size:0.85rem;">
+                        ${escaparHTML(rotuloEntrega(entrega))} • ${escaparHTML(contato)}
+                    </button>
                 `;
             }).join('');
+        } else {
+            barEl.hidden = true;
+            barEl.innerHTML = '';
+        }
+    }
 
-            messagesEl.scrollTop = messagesEl.scrollHeight;
+    const entregaAtiva = disponiveis.find(item => item.id_entrega === chatEntregaAtivaId);
+    if (!entregaAtiva) return;
 
+    const nomeContato = currentRole === 'vendor'
+        ? `${entregaAtiva.entregador_nome || 'Entregador'}${entregaAtiva.entregador_telefone ? ` (${entregaAtiva.entregador_telefone})` : ''}`
+        : (entregaAtiva.empresa_nome || 'Empresa');
+
+    if (titleEl) {
+        titleEl.textContent = `Entrega ${rotuloEntrega(entregaAtiva)} — ${nomeContato}`;
+    }
+    if (subEl) {
+        subEl.textContent = `${formatarStatus(entregaAtiva.status)} • ${entregaAtiva.endereco_coleta || '-'} → ${entregaAtiva.endereco_destino || '-'}`;
+    }
+    if (inputEl) {
+        inputEl.disabled = false;
+        inputEl.placeholder = 'Digite sua mensagem...';
+    }
+    if (sendBtn) sendBtn.disabled = false;
+
+    observarMensagensChat(entregaAtiva.id_entrega);
+}
+
+function observarMensagensChat(idEntrega) {
+    pararChat();
+
+    const token = ++chatRenderToken;
+    const boxEl = elemento('chat-messages') || elemento('chat-messages-box');
+
+    if (boxEl) {
+        boxEl.innerHTML = `<p class="empty-track-msg" style="text-align:center;opacity:0.75;margin:auto;">Carregando mensagens...</p>`;
+    }
+
+    unsubscribeChat = db.collection(COL.chat)
+        .where('id_entrega', '==', idEntrega)
+        .onSnapshot(snapshot => {
+            if (token !== chatRenderToken) return;
+
+            const mensagens = snapshot.docs
+                .map(doc => ({ id_mensagem: doc.id, ...doc.data() }))
+                .sort((a, b) =>
+                    obterMilissegundos(a.data_envio) - obterMilissegundos(b.data_envio)
+                );
+
+            renderizarMensagensChat(mensagens);
         }, error => {
-            console.error('Erro ao ouvir mensagens do chat:', error);
-
-            exibirFeedback(
-                'app-feedback',
-                'Não foi possível atualizar as mensagens.'
-            );
+            console.error('Erro ao carregar mensagens do chat:', error);
+            exibirFeedback('app-feedback', 'Erro ao carregar mensagens: ' + error.message);
+            if (boxEl) {
+                boxEl.innerHTML = `<p class="empty-track-msg">Não foi possível carregar as mensagens.</p>`;
+            }
         });
 }
 
-function fecharChat() {
-    pararListener(chatUnsubscribe);
+function renderizarMensagensChat(mensagens) {
+    const boxEl = elemento('chat-messages') || elemento('chat-messages-box');
+    if (!boxEl) return;
 
-    chatUnsubscribe = null;
-    currentChatDeliveryId = null;
-    currentChatDelivery = null;
-
-    const destino = chatReturnView ||
-        (currentRole === 'vendor'
-            ? 'sub-vendor-dash'
-            : 'sub-driver-dash');
-
-    chatReturnView = null;
-
-    navigateApp(destino);
-}
-
-// =====================================
-// ENVIO DE MENSAGENS
-// =====================================
-
-function iniciarChatForm() {
-    const chatForm = elemento('chat-form');
-
-    if (!chatForm || chatForm.dataset.initialized === 'true') {
+    if (!mensagens.length) {
+        boxEl.innerHTML = `
+            <p class="empty-track-msg" style="text-align:center;opacity:0.75;margin:auto;">
+                Nenhuma mensagem ainda. Envie a primeira mensagem abaixo.
+            </p>
+        `;
         return;
     }
 
-    chatForm.dataset.initialized = 'true';
+    boxEl.innerHTML = mensagens.map(msg => {
+        const minha = msg.remetente_uid === currentUser?.uid;
+        const autor = minha
+            ? 'Você'
+            : (msg.remetente_nome || (msg.remetente_role === 'vendor' ? 'Empresa' : 'Entregador'));
 
-    chatForm.addEventListener('submit', async event => {
+        return `
+            <div class="chat-message ${minha ? 'sent' : 'received'}">
+                <div>${escaparHTML(msg.texto || '')}</div>
+                <span class="chat-message-meta">
+                    ${escaparHTML(autor)} • ${escaparHTML(obterData(msg.data_envio))}
+                </span>
+            </div>
+        `;
+    }).join('');
+
+    boxEl.scrollTop = boxEl.scrollHeight;
+}
+
+function sendChatMessage(event) {
+    if (event && typeof event.preventDefault === 'function') {
         event.preventDefault();
+    }
+    return enviarMensagemChat();
+}
 
-        if (
-            chatSending ||
-            !currentChatDeliveryId ||
-            !usuarioAutenticado()
-        ) {
-            return;
+async function enviarMensagemChat() {
+    if (chatEnviando) return;
+
+    if (!usuarioAutenticado()) {
+        exibirFeedback('app-feedback', 'Você precisa estar logado para enviar mensagens.');
+        return;
+    }
+
+    const inputEl = elemento('chat-input') || elemento('chat-message-input');
+    const sendBtn = elemento('chat-form')?.querySelector('button[type="submit"]') || elemento('chat-send-btn');
+    const texto = inputEl?.value.trim() || '';
+
+    if (!texto) return;
+
+    if (texto.length > 500) {
+        exibirFeedback('app-feedback', 'A mensagem aceita no máximo 500 caracteres.');
+        return;
+    }
+
+    const disponiveis = obterEntregasComChat();
+
+    if (!chatEntregaAtivaId && disponiveis.length) {
+        chatEntregaAtivaId = disponiveis[0].id_entrega;
+    }
+
+    const entregaValida = disponiveis.some(
+        item => item.id_entrega === chatEntregaAtivaId
+    );
+
+    if (!entregaValida) {
+        exibirFeedback(
+            'app-feedback',
+            'O chat só fica disponível quando a entrega foi aceita por um entregador e ainda não foi concluída.'
+        );
+        return;
+    }
+
+    chatEnviando = true;
+    if (sendBtn) sendBtn.disabled = true;
+
+    try {
+        const msgRef = db.collection(COL.chat).doc();
+
+        await msgRef.set({
+            id_mensagem: msgRef.id,
+            id_entrega: chatEntregaAtivaId,
+            remetente_uid: currentUser.uid,
+            remetente_role: currentRole,
+            remetente_nome: nomeUsuario(),
+            texto,
+            data_envio: timestampServidor()
+        });
+
+        if (inputEl) {
+            inputEl.value = '';
+            inputEl.focus();
         }
-
-        const input = elemento('chat-input');
-        const texto = input?.value.trim() || '';
-
-        if (!texto) return;
-
-        if (!currentChatDelivery) {
-            exibirFeedback(
-                'app-feedback',
-                'Não foi possível identificar a entrega.'
-            );
-
-            return;
-        }
-
-        chatSending = true;
-
-        try {
-            const deliveryId = currentChatDeliveryId;
-
-            const pertenceAoUsuario =
-                currentRole === 'vendor'
-                    ? currentChatDelivery.empresaId === currentUser.uid
-                    : currentChatDelivery.entregadorId === currentUser.uid;
-
-            if (!pertenceAoUsuario) {
-                throw new Error('Você não tem autorização para enviar mensagens.');
-            }
-
-            await db.collection('deliveries')
-                .doc(deliveryId)
-                .collection('messages')
-                .add({
-                    senderId: currentUser.uid,
-                    senderName: nomeUsuario(),
-                    senderRole: currentRole,
-                    text: texto,
-                    createdAt: firebase.firestore.FieldValue.serverTimestamp()
-                });
-
-            if (
-                input &&
-                currentChatDeliveryId === deliveryId
-            ) {
-                input.value = '';
-            }
-
-        } catch (error) {
-            console.error('Erro ao enviar mensagem:', error);
-
-            exibirFeedback(
-                'app-feedback',
-                error.message || 'Não foi possível enviar a mensagem.'
-            );
-
-        } finally {
-            chatSending = false;
-        }
-    });
+    } catch (error) {
+        console.error('Erro ao enviar mensagem:', error);
+        exibirFeedback('app-feedback', 'Erro ao enviar mensagem: ' + error.message);
+    } finally {
+        chatEnviando = false;
+        if (sendBtn) sendBtn.disabled = false;
+    }
 }
 
 // =====================================
@@ -2547,20 +3101,16 @@ function iniciarChatForm() {
 
 async function logout() {
     limparMiniMapas();
+    removerMapaPreview();
 
     pararObservacaoEntregas();
-    pararListener(historyUnsubscribe);
-    pararListener(chatUnsubscribe);
-
-    historyUnsubscribe = null;
-    chatUnsubscribe = null;
+    pararChat();
 
     entregasEmpresaAtuais = [];
+    entregasMotoristaAtuais = [];
     entregaAcompanhamentoId = null;
-
-    currentChatDeliveryId = null;
-    currentChatDelivery = null;
-    chatReturnView = null;
+    chatEntregaAtivaId = null;
+    perfilCache.clear();
 
     currentUser = null;
     currentUserData = null;
@@ -2572,10 +3122,7 @@ async function logout() {
     } catch (error) {
         console.error('Erro ao sair:', error);
 
-        exibirFeedback(
-            'auth-feedback',
-            'Não foi possível encerrar a sessão.'
-        );
+        exibirFeedback('auth-feedback', 'Não foi possível encerrar a sessão.');
     }
 
     const app = elemento('view-app');
@@ -2593,7 +3140,33 @@ async function logout() {
 
 document.addEventListener('DOMContentLoaded', () => {
     iniciarAutenticacao();
-    iniciarChatForm();
+
+    ['pickup', 'delivery'].forEach(prefixo => {
+        elemento(`${prefixo}-cep`)?.addEventListener('input', () => tratarCEP(prefixo));
+
+        elemento(`${prefixo}-number`)?.addEventListener('input', () => {
+            atualizarEnderecoDoCEP(prefixo);
+            atualizarPreviaPreco();
+        });
+    });
+
+    ['pickup-address', 'delivery-address'].forEach(id => {
+        const el = elemento(id);
+
+        if (el) {
+            el.addEventListener('input', atualizarPreviaPreco);
+            el.addEventListener('change', atualizarPreviaPreco);
+        }
+    });
+
+    const formularioEntrega = elemento('new-delivery-form');
+
+    if (formularioEntrega) {
+        formularioEntrega.addEventListener('submit', event => {
+            event.preventDefault();
+            publishDelivery();
+        });
+    }
 
     const backdrop = elemento('sidebar-backdrop');
 
